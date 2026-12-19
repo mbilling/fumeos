@@ -19,7 +19,7 @@ On each machine the model writes that machine's code.
 Each [release](https://github.com/mbilling/fumeos/releases) has two ready stick images, built and tested
 from this source by `.github/workflows/release.yml`: `fumeos-pc-x86_64.img.gz` for PCs and
 `fumeos-arm64.img.gz` for 64-bit ARM machines with UEFI firmware. Write one to a USB stick (balenaEtcher
-reads `.img.gz` directly) and boot it. They start empty: paste your Anthropic API key on first boot.
+reads `.img.gz` directly) and boot it. They start empty: paste an Anthropic or OpenAI API key on first boot.
 `make release` builds the same images locally.
 
 ## Run it
@@ -65,11 +65,11 @@ save goes in `\docs`, both on the stick. Apps are machine code, so each build li
 | `src/fumeos.asm` | PE header by hand, startup, main loop, variables |
 | `src/net.inc` | DHCP via firmware, TCP via firmware, DNS, HTTP/1.1 |
 | `src/tls.inc`, `src/crypto.inc` | TLS 1.3 client: X25519, ChaCha20-Poly1305, ECDSA certificate checks |
-| `src/chat.inc`, `src/json.inc` | Messages API, streaming, conversation history |
+| `src/chat.inc`, `src/json.inc` | Messages API and Responses API, streaming, conversation history |
 | `src/exec.inc` | hex loader, fault and timeout handling |
 | `src/apps.inc`, `src/store.inc` | parts, launching and keeping apps, services for apps, files |
 | `src/protect.inc`, `src/journal.inc` | ring 3 and page tables for programs (PC); resuming after a crash |
-| `src/prompt.txt`, `src/prompt-arm.txt`, `src/tools.json` | what the model is told, per machine |
+| `src/prompt.txt`, `src/prompt-arm.txt`, `src/tools.json`, `src/tools-openai.json` | what the model is told, per machine; the tools in each API's shape |
 | `tools/arm.py` | the x86-64 to AArch64 translator for the ARM build |
 | `src/arm/exec.s` | the ARM parts written by hand: running a program, catching its faults, the deadline |
 
@@ -83,8 +83,9 @@ TLS is built in because stock OVMF firmware offers no ECDHE cipher suites, and t
 ## Limits
 
 - fumeos never calls ExitBootServices: firmware still drives the network, USB and screen.
-- Wired network only, Anthropic API only.
-- The model can search the web and read pages (Anthropic's `web_search` and `web_fetch`, run on
+- Wired network only. The key picks the API: one starting `sk-ant-` talks to Anthropic, any other to
+  OpenAI (the Responses API, offering gpt-5 and later; gpt-6.3-astra comes first).
+- With an Anthropic key the model can search the web and read pages (Anthropic's `web_search` and `web_fetch`, run on
   Anthropic's side), so it can look up specs instead of building from memory. fumeos shows each lookup
   as `[searching the web: ...]` or `[reading ...]`. Searches cost $10 per 1,000 on top of tokens; at most
   5 searches and 10 page reads per turn. If the key's organization has the web tools turned off,

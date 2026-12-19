@@ -313,9 +313,31 @@ tls_open:                       ; connect to [hostip] and authenticate it. CF on
   lea rdi,[tb]
   mov ecx,hello_len
   rep movsb
+  mov rcx,[hostn]               ; server_name last: the host differs by provider
+  xor eax,eax
+  mov [rdi],eax
+  mov [rdi+4],eax
+  lea eax,[rcx+5]
+  mov [rdi+3],al
+  sub eax,2
+  mov [rdi+5],al
+  sub eax,3
+  mov [rdi+8],al
+  add rdi,9
+  mov rsi,[host]
+  rep movsb
   mov [tn],rdi
-  lea rax,[tb]
-  sub [tn],rax
+  lea rdx,[tb]
+  sub [tn],rdx
+  mov rax,[tn]
+  sub eax,4
+  mov [rdx+3],al
+  mov [rdx+2],ah
+  lea rdx,[tb+hello_x-hello]
+  mov rax,rdi
+  sub rax,rdx
+  mov [rdx-1],al
+  mov [rdx-2],ah
   lea rsi,[rnd]
   lea rdi,[tb+hello_rnd-hello]
   mov ecx,4
@@ -981,7 +1003,7 @@ certsig:                        ; rsi = child struct, rdi = signer's x|y, eax = 
   pop rbx
   ret
 
-hostmatch:                      ; CF unless the leaf's subjectAltName lists v_host. Preserves rsi.
+hostmatch:                      ; CF unless the leaf's subjectAltName lists [host]. Preserves rsi.
   push rsi
   push rbx
   mov rsi,[leaf+C_EXT]
@@ -1025,9 +1047,9 @@ hostmatch:                      ; CF unless the leaf's subjectAltName lists v_ho
   lea rbx,[rsi+rcx]
   cmp al,0x82                   ; dNSName
   jne .gnext
-  cmp rcx,v_host_len
+  cmp rcx,[hostn]
   jne .gnext
-  lea rdi,[v_host]
+  mov rdi,[host]
   repe cmpsb
   je .yes
 .gnext:
@@ -1044,18 +1066,15 @@ hostmatch:                      ; CF unless the leaf's subjectAltName lists v_ho
   stc
   ret
 
-hello:                          ; ClientHello; random and key share are filled in
-  db 1,0
-  db (hello_end-hello_b)>>8,(hello_end-hello_b)&255
-hello_b:
+hello:                          ; ClientHello; random, key share, server name and lengths are filled in
+  db 1,0,0,0
   db 3,3
 hello_rnd: times 32 db 0
   db 0                          ; no session id
   db 0,2,0x13,0x03              ; TLS_CHACHA20_POLY1305_SHA256
   db 1,0
-  db (hello_end-hello_x)>>8,(hello_end-hello_x)&255
+  db 0,0
 hello_x:
-  db 0,0,0,v_host_len+5,0,v_host_len+3,0,0,v_host_len, HOST      ; server_name
   db 0,10,0,4,0,2,0,0x1D                                         ; x25519
   db 0,13,0,6,0,4,4,3,5,3                                        ; ecdsa p256/sha256, p384/sha384
   db 0,43,0,3,2,3,4                                              ; TLS 1.3

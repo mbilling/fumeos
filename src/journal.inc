@@ -13,19 +13,35 @@ jrn_save:                       ; the conversation, ending in crash reports for 
   push rbx
   mov rax,[rend]
   mov [wp],rax
+  cmp qword [oai],0
+  jne .first
   emit ',{"role":"user","content":['
+.first:
   mov rbx,[ABUF]
   inc rbx
 .item:
   mov rsi,rbx
   key 'type'
   jc .next
+  isstr 'function_call'
+  je .ocall
   isstr 'tool_use'
   jne .next
   call wcomma
-  emit '{"type":"tool_result","is_error":true,"content":"CRASH: the whole machine went down while the tools of this reply ran, and has been restarted. Parts stored in earlier replies are still there; programs loaded earlier are gone from memory. Work out what went wrong and fix it before running it again.","tool_use_id":'
+  emit '{"type":"tool_result","is_error":true,"content":"'
+  call .crash
+  emit '","tool_use_id":'
   mov rsi,rbx
   key 'id'
+  jmp .id
+.ocall:
+  call wcomma
+  emit '{"type":"function_call_output","output":"'
+  call .crash
+  emit '","call_id":'
+  mov rsi,rbx
+  key 'call_id'
+.id:
   call wraw
   emit '}'
 .next:
@@ -36,8 +52,14 @@ jrn_save:                       ; the conversation, ending in crash reports for 
   jne .end
   lea rbx,[rsi+1]
   jmp .item
+.crash:
+  emit 'CRASH: the whole machine went down while the tools of this reply ran, and has been restarted. Parts stored in earlier replies are still there; programs loaded earlier are gone from memory. Work out what went wrong and fix it before running it again.'
+  ret
 .end:
+  cmp qword [oai],0
+  jne .parts
   emit ']}'
+.parts:
   mov rdi,[RESP]                ; parts: count, bytes, old address, table, text
   mov eax,[nparts]
   mov [rdi],rax

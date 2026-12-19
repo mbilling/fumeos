@@ -902,7 +902,7 @@ resolve:                        ; -> [hostip], CF on failure
   mov dword [rdi+4],0x00000100
   mov dword [rdi+8],0
   add rdi,12
-  lea rsi,[v_host]
+  mov rsi,[host]
 .lab:
   mov rdx,rdi                   ; length byte
   inc rdi
@@ -1036,9 +1036,16 @@ http_do:
   mov rsi,rbx
   call wstr
   emit {' HTTP/1.1',13,10,'Host: '}
-  lea rsi,[v_host]
+  mov rsi,[host]
   call wstr
-  emit {13,10,'User-Agent: fumeos/0.1',13,10,'anthropic-version: 2026-10-21',13,10,'Connection: close',13,10,'x-api-key: '}
+  emit {13,10,'User-Agent: fumeos/0.1',13,10,'Connection: close',13,10}
+  cmp qword [oai],0
+  jne .bearer
+  emit {'anthropic-version: 2026-10-21',13,10,'x-api-key: '}
+  jmp .key
+.bearer:
+  emit 'Authorization: Bearer '
+.key:
   lea rsi,[apikey]
   call wstr
   test r12,r12
@@ -1303,6 +1310,16 @@ http_report:                    ; rax = http_do's result: explain a failure
   mov rsi,[RESP]
   key 'error'
   jc .nl
+  push rsi
+  key 'code'                    ; OpenAI quotes a refused key back: say it plainly instead
+  jc .msg
+  isstr 'invalid_api_key'
+  jne .msg
+  pop rsi
+  print `invalid API key`
+  jmp .nl
+.msg:
+  pop rsi
   key 'message'
   jc .nl
   call putj

@@ -1,7 +1,12 @@
-"""A stand-in for the Messages API: checks what fumeos sends, streams back scripted replies."""
+"""A stand-in for the Messages API and, for other keys, OpenAI's Responses API: checks what fumeos
+sends, streams back scripted replies. Responses requests are recorded in the Messages shape, so the
+same checks in run.py read both."""
 import http.server, json, os, socket, ssl, threading, time
 
-KEY = 'sk-test-0123456789abcdefghijklmnopqrstuvwxyz'
+KEY = 'sk-ant-test-0123456789abcdefghijklmnopqrstuvwxyz'
+OKEY = 'sk-proj-test-0123456789abcdefghijklmnopqrstuvwxyz'
+OMODELS = ['tts-1', 'gpt-6.2-astra', 'gpt-6.3-astra-healthcare', 'gpt-4o', 'gpt-5.5-2026-04-23', 'gpt-5-search-api',
+           'gpt-6.3-astra', 'gpt-5.4-mini', 'chat-latest']
 PROGRAMS = {
     'screen': ("53 4883EC20 488B4A40 488D15 %msg ; a comment: \"quoted\"\nFF5108 4883C420 5B C3\n"
                ":msg 'HELLO-FROM-MODEL-CODE' 0D00 0A00 0000", None),
@@ -100,13 +105,26 @@ class H(http.server.BaseHTTPRequestHandler):
     def start(self, code, ctype):
         self.send_response(code); self.send_header('Content-Type', ctype)
         self.send_header('Transfer-Encoding', 'chunked'); self.end_headers()
-    def fail(self, code, msg):
-        b = json.dumps({'type': 'error', 'error': {'type': 'x', 'message': msg}}).encode()
+    def fail(self, code, msg, ocode=None):
+        e = {'message': msg, 'type': 'x', 'param': None, 'code': ocode} if self.oai else {'type': 'x', 'message': msg}
+        b = json.dumps({'error': e} if self.oai else {'type': 'error', 'error': e}).encode()
         self.send_response(code); self.send_header('content-length', str(len(b)))
         self.end_headers(); self.wfile.write(b)
+    @property
+    def oai(self): return 'Authorization' in self.headers
+    def authorized(self):
+        if not self.oai: return self.headers.get('x-api-key') == KEY
+        a = self.headers['Authorization']
+        if a == 'Bearer ' + OKEY: return True
+        self.fail(401, f'Incorrect API key provided: {a[7:]}. You can find your API key at https://platform.openai.com/account/api-keys.', 'invalid_api_key')
 
     def do_GET(self):
-        seen_keys.append(self.headers.get('x-api-key'))
+        seen_keys.append(self.headers.get('Authorization') or self.headers.get('x-api-key'))
+        if self.oai:
+            if not self.authorized(): return
+            check(self.path == '/v1/models' and 'anthropic-version' not in self.headers, f'GET {self.path}')
+            b = json.dumps({'object': 'list', 'data': [{'id': m, 'object': 'model', 'created': 1, 'owned_by': 'system'} for m in OMODELS]}).encode()
+            self.start(200, 'application/json'); self.chunk(b); return self.chunk(b'')
         if self.headers.get('x-api-key') != KEY: return self.fail(401, 'invalid x-api-key')
         b = json.dumps({'data': [
             {'type': 'model', 'capabilities': {'id': 'decoy', 'x': [1, {'a': ']'}]}, 'id': 'model-one', 'display_name': 'One'},
@@ -120,13 +138,23 @@ class H(http.server.BaseHTTPRequestHandler):
         try: r = json.loads(raw)
         except Exception as e:
             errors.append(f'bad request JSON: {e}'); return self.fail(400, 'bad json')
+        if self.oai:
+            if not self.authorized(): return
+            check(self.path == '/v1/responses' and 'anthropic-version' not in self.headers, f'POST {self.path}')
+            check(r['model'] in ('gpt-6.3-astra', 'gpt-6.2-astra') and r['store'] is False and r['max_output_tokens'] == 64000, 'model/store')
+            check(r['reasoning'] == {'summary': 'auto'}, 'reasoning setting')
+            check(r.get('include') == ['reasoning.encrypted_content'], 'encrypted reasoning asked for')
+            check(all(t['type'] == 'function' and t['strict'] is False and t['parameters']['type'] == 'object' for t in r['tools']), 'function tools')
+            r = normalize(r)
+        else:
+            check(self.path == '/v1/messages' and self.headers.get('anthropic-version') == '2026-10-21', 'version header')
+            check(r['model'] in ('model-one', 'model-two'), 'model')
+            check(r.get('thinking') == ({'type': 'adaptive', 'display': 'summarized'} if r['model'] == 'model-two' else None), 'thinking setting')
+            check(all(t['eager_input_streaming'] for t in r['tools'] if 'input_schema' in t), 'eager')
         requests.append(r)
-        check(self.headers.get('anthropic-version') == '2026-10-21', 'version header')
-        check(r['model'] in ('model-one', 'model-two') and r['stream'] is True, 'model/stream')
-        check(r.get('thinking') == ({'type': 'adaptive', 'display': 'summarized'} if r['model'] == 'model-two' else None), 'thinking setting')
+        check(r['stream'] is True, 'stream')
         names = [t['name'] for t in r['tools']]; client = ['exec', 'part', 'app', 'kept']
         check(names in (client, client + ['web_search', 'web_fetch']) and 'UEFI' in r['system'], f'tools/system: {names}')
-        check(all(t['eager_input_streaming'] for t in r['tools'] if 'input_schema' in t), 'eager')
         if REFUSE_WEB and 'web_search' in names: return self.fail(400, 'web_search is not enabled for this organization')
         last = r['messages'][-1]; block = last['content'][-1]
         if last['role'] == 'assistant':                 # the continuation of a paused reply
@@ -134,6 +162,10 @@ class H(http.server.BaseHTTPRequestHandler):
             check(srv and srv[0]['input'] == {'query': 'UEFI GOP "GUID"'}, f'server tool call kept: {srv}')
             check(any(b['type'] == 'web_search_tool_result' and b['tool_use_id'] == srv[0]['id'] for b in last['content']), 'result kept')
             return self.sse([('text', 'The GUID is 9042A9DE.')], 'end_turn')
+        for i, m in enumerate(r['messages']):              # the real APIs refuse a tool call left unanswered
+            calls = [b['id'] for b in m['content'] if m['role'] == 'assistant' and b['type'] == 'tool_use']
+            after = r['messages'][i + 1]['content'] if i + 1 < len(r['messages']) else []
+            check(set(calls) <= {b.get('tool_use_id') for b in after}, f'unanswered tool call {calls}')
         check(last['role'] == 'user', 'last role')
         for m in r['messages']:
             for b in m['content']:
@@ -161,8 +193,10 @@ class H(http.server.BaseHTTPRequestHandler):
                                                    'encrypted_content': 'ZW5j/+==', 'page_age': None}]})], 'pause_turn')
         if t == 'drop' and not self.server.dropped:     # the line goes dead mid-reply, once
             self.server.dropped = 1; self.start(200, 'text/event-stream')
-            self.chunk(b'event: message_start\ndata: {"type":"message_start","message":{"usage":{}}}\n\n')
+            self.chunk(b'event: response.created\ndata: {"type":"response.created","response":{"status":"in_progress"}}\n\n' if self.oai else
+                       b'event: message_start\ndata: {"type":"message_start","message":{"usage":{}}}\n\n')
             socket.socket.shutdown(self.connection, socket.SHUT_RDWR); return   # no TLS goodbye: a dead line
+        if t == 'calllimit': return self.sse([('tool', 'output'), ('text', 'and then it went on and')], 'max_tokens')
         if t == 'refuse': return self.sse([('text', 'partial')], 'refusal')
         if t == 'slow': return self.sse([('text', 'worth the wait')], 'end_turn', slow=True)
         if t == 'both': return self.sse([('tool', 'output'), ('tool', 'badhex')], 'tool_use')
@@ -171,6 +205,7 @@ class H(http.server.BaseHTTPRequestHandler):
 
     def sse(self, blocks, stop, slow=False):
         if slow: time.sleep(12)
+        if self.oai: return self.osse(blocks, stop, slow)
         self.start(200, 'text/event-stream')
         def ev(d): self.chunk(f'event: {d["type"]}\ndata: {json.dumps(d)}\n\n'.encode())
         ev({'type': 'message_start', 'message': {'id': 'm', 'content': [], 'usage': {}}})
@@ -194,16 +229,92 @@ class H(http.server.BaseHTTPRequestHandler):
                       [{'type': 'input_json_delta', 'partial_json': inp[j:j+7]} for j in range(0, len(inp), 7)])
             elif k == 'raw': block(v, [])               # a result block arrives whole
             else:
-                if k == 'call': name, inp = v
-                else:
-                    code, secs = PROGRAMS[v]; name, inp = 'exec', {'code': code, **({'seconds': secs} if secs else {})}
-                inp = inp if isinstance(inp, str) else json.dumps(inp); size = 7 if len(inp) < 2000 else 400
+                name, inp, size = call(k, v)
                 block({'type': 'tool_use', 'id': f'toolu_{len(requests)}_{n}', 'name': name, 'input': {}},
                       [{'type': 'input_json_delta', 'partial_json': inp[j:j+size]} for j in range(0, len(inp), size)])
         ev({'type': 'message_delta', 'delta': {'stop_reason': stop, 'stop_sequence': None}, 'usage': {'output_tokens': 1}})
         ev({'type': 'message_stop'}); self.chunk(b'')
 
+    def osse(self, blocks, stop, slow):             # the same reply as Responses API events
+        self.start(200, 'text/event-stream')
+        seq, out, r = 0, [], len(requests)
+        def ev(d):
+            nonlocal seq; d['sequence_number'] = seq; seq += 1
+            self.chunk(f'event: {d["type"]}\ndata: {json.dumps(d)}\n\n'.encode())
+        resp = lambda status, **k: {'id': f'resp_{r}', 'object': 'response', 'status': status, 'model': 'gpt-6.3-astra',
+                                    'instructions': 'x' * 5000, 'output': out, 'error': None, **k}
+        ev({'type': 'response.created', 'response': resp('in_progress')})
+        self.chunk(b': keep-alive\n\n')
+        def item(added, deltas, done):
+            i = len(out)
+            ev({'type': 'response.output_item.added', 'output_index': i, 'item': added})
+            for d in deltas: ev({'output_index': i, 'item_id': added['id'], **d})
+            SENT[done['id']] = done; out.append(done)
+            ev({'type': 'response.output_item.done', 'output_index': i, 'item': done})
+        sm = 'h"mm\n'; part = lambda t: {'type': 'summary_text', 'text': t}
+        item({'type': 'reasoning', 'id': f'rs_{r}', 'summary': [], 'encrypted_content': 'c2ln/+=='},
+             [{'type': 'response.reasoning_summary_part.added', 'summary_index': 0, 'part': part('')},
+              {'type': 'response.reasoning_summary_text.delta', 'summary_index': 0, 'delta': 'h"m'},
+              {'type': 'response.reasoning_summary_text.delta', 'summary_index': 0, 'delta': 'm\n'},
+              {'type': 'response.reasoning_summary_text.done', 'summary_index': 0, 'text': sm},
+              {'type': 'response.reasoning_summary_part.done', 'summary_index': 0, 'part': part(sm)}],
+             {'type': 'reasoning', 'id': f'rs_{r}', 'summary': [part(sm)], 'encrypted_content': 'c2ln/+=='})
+        if slow: time.sleep(12)
+        for n, (k, v) in enumerate(blocks):
+            if k == 'text':
+                if stop == 'refusal': kind, f, p = 'refusal', 'refusal', {'type': 'refusal', 'refusal': v}
+                else: kind, f, p = 'output_text', 'text', {'type': 'output_text', 'text': v, 'annotations': [], 'logprobs': []}
+                m = {'type': 'message', 'id': f'msg_{r}_{n}', 'role': 'assistant', 'phase': 'final_answer'}
+                item({**m, 'status': 'in_progress', 'content': []},
+                     [{'type': 'response.content_part.added', 'content_index': 0, 'part': {**p, f: ''}}] +
+                     [{'type': f'response.{kind}.delta', 'content_index': 0, 'delta': v[j:j+5]} for j in range(0, len(v), 5)] +
+                     [{'type': f'response.{kind}.done', 'content_index': 0, f: v},
+                      {'type': 'response.content_part.done', 'content_index': 0, 'part': p}],
+                     {**m, 'status': 'completed', 'content': [p]})
+            else:
+                name, inp, size = call(k, v)
+                f = {'type': 'function_call', 'id': f'fc_{r}_{n}', 'call_id': f'call_{r}_{n}', 'name': name}
+                cut = stop == 'max_tokens'
+                item({**f, 'arguments': '', 'status': 'in_progress'},
+                     [{'type': 'response.function_call_arguments.delta', 'delta': inp[j:j+size]} for j in range(0, len(inp), size)] +
+                     ([] if cut else [{'type': 'response.function_call_arguments.done', 'arguments': inp}]),
+                     {**f, 'arguments': inp, 'status': 'incomplete' if cut else 'completed'})
+        if stop == 'max_tokens': ev({'type': 'response.incomplete', 'response': resp('incomplete', incomplete_details={'reason': 'max_output_tokens'})})
+        else: ev({'type': 'response.completed', 'response': resp('completed')})
+        self.chunk(b'')
+
+def call(k, v):                                     # a scripted tool call -> name, JSON text, delta size
+    if k == 'call': name, inp = v
+    else:
+        code, secs = PROGRAMS[v]; name, inp = 'exec', {'code': code, **({'seconds': secs} if secs else {})}
+    inp = inp if isinstance(inp, str) else json.dumps(inp)
+    return name, inp, 7 if len(inp) < 2000 else 400
+
 THINK = {'type': 'thinking', 'thinking': 'h"mm\n', 'signature': 'c2ln/+=='}
+SENT = {}                                           # output items by id, as streamed: they must come back unchanged
+
+def normalize(o):                                   # a Responses request, in the Messages shape run.py reads
+    msgs = []
+    for it in o['input']:
+        if it.get('role') == 'user':
+            check(all(c['type'] == 'input_text' for c in it['content']), f'user item: {it}')
+            msgs.append({'role': 'user', 'content': [{'type': 'text', 'text': c['text']} for c in it['content']]})
+        elif it.get('type') == 'function_call_output':
+            out = it['output']; err = out.startswith('ERROR: ')
+            b = {'type': 'tool_result', 'tool_use_id': it['call_id'], 'content': out[7:] if err else out, **({'is_error': True} if err else {})}
+            if msgs and msgs[-1]['role'] == 'user' and msgs[-1]['content'][0]['type'] == 'tool_result': msgs[-1]['content'].append(b)
+            else: msgs.append({'role': 'user', 'content': [b]})
+        else:
+            check(SENT.get(it.get('id')) == it, f'output item altered: {it}')
+            if it['type'] == 'reasoning': b = THINK
+            elif it['type'] == 'message': b = {'type': 'text', 'text': it['content'][0].get('text', '')}
+            else:
+                try: inp = json.loads(it['arguments'])
+                except ValueError: inp = {}
+                b = {'type': 'tool_use', 'id': it['call_id'], 'name': it['name'], 'input': inp}
+            if msgs and msgs[-1]['role'] == 'assistant': msgs[-1]['content'].append(b)
+            else: msgs.append({'role': 'assistant', 'content': [b]})
+    return {'model': o['model'], 'stream': o['stream'], 'messages': msgs, 'tools': o['tools'], 'system': o['instructions']}
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 
@@ -213,3 +324,4 @@ def serve(port=8443):
     s.handle_error = lambda *a: None               # fumeos hanging up on a bad certificate is the point
     s.socket = ctx.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
     threading.Thread(target=s.serve_forever, daemon=True).start()
+    return s

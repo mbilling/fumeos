@@ -7,6 +7,9 @@ default rel
 %ifndef HOST
   %define HOST 'api.anthropic.com'
 %endif
+%ifndef OHOST                   ; for keys that do not start sk-ant-
+  %define OHOST 'api.openai.com'
+%endif
 %ifndef PORT
   %define PORT 443
 %endif
@@ -138,7 +141,7 @@ start:
 .key:
   cmp qword [keylen],0
   jne .models
-  print `\nPaste an Anthropic API key: `
+  print `\nPaste an Anthropic or OpenAI API key: `
   lea rdi,[apikey]
   mov ecx,255
   mov edx,1
@@ -300,8 +303,12 @@ helptext:
   db 'Apps, their documents and your key are stored on the USB stick.',10,0
 url_models: db '/v1/models?limit=100',0
 url_msgs:   db '/v1/messages',0
+url_omodels: db '/v1/models',0
+url_resp:   db '/v1/responses',0
 v_host:     db HOST,0
 v_host_len equ $-v_host-1
+v_ohost:    db OHOST,0
+v_ohost_len equ $-v_ohost-1
 
 %ifdef ARM
 prompt: incbin "prompt-arm.txt"
@@ -310,6 +317,8 @@ prompt: incbin "prompt.txt"
 %endif
 prompt_len equ $-prompt
 tools:  incbin "tools.json"
+  db 0
+otools: incbin "tools-openai.json"
   db 0
   align 4096, db 0
 text_size equ $-$$-0x1000
@@ -348,6 +357,9 @@ keylen: resq 1
 keynew: resq 1
 apikey: resb 264
 model: resb 136
+oai: resq 1                      ; 1: the key is OpenAI's
+host: resq 1                     ; and so is this API host
+hostn: resq 1
 ; net
 nh: resq 1
 hbuf: resq 1
@@ -474,6 +486,8 @@ inbuf: resb IN_SIZE
 mlist: resq 128                 ; the model objects offered, in RESP
 adapt: resq 1                    ; the chosen model takes adaptive thinking
 thk: resq 1                      ; thinking text is on screen
+ocalls: resq 1                   ; the reply calls tools that need results
+orefused: resq 1                 ; and it refused
 busy: resq 1
 busyt0: resq 1
 busysec: resq 1

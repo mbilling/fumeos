@@ -78,13 +78,13 @@ cp inter.key rogue.key; cp inter.csr rogue.csr; sign rogue other "-sha384 -days 
 cat good.pem inter.pem > good.crt; cat wrong.pem inter.pem > wrong.crt; cat old.pem inter.pem > old.crt; cat good.pem rogue.pem > rogue.crt
 cat good.pem wrong.pem > nointer.crt""")
 cert = lambda n: mock.ctx.load_cert_chain(f'{T}/{n}.crt', f"{T}/{'good' if n in ('rogue', 'nointer') else n}.key")
-cert('good'); mock.serve()
-H = f"""-DHOST="'mock.test'" -DADDR=0x0202000A -DPORT=8443 -DTESTROOT='"{T}/root.bin"'"""
+cert('good'); srv = mock.serve()
+H = f"""-DHOST="'mock.test'" -DOHOST="'mock.test'" -DADDR=0x0202000A -DPORT=8443 -DTESTROOT='"{T}/root.bin"'"""
 
 img = build('mock', H)
 pc = PC(img, '-qmp', f'unix:{T}/qmp,server,nowait')
 pc.expect('fumeos\n', 120); pc.expect('API key: ', 60); print(f'ok   booted from USB to key prompt in {time.time()-pc.t0:.0f}s')
-cert('wrong'); pc.send('sk-wrong')
+cert('wrong'); pc.send('sk-ant-wrong')
 for n, why in (('old', 'for another host'), ('rogue', 'has expired'), ('nointer', 'not signed by a trusted root'), ('good', 'not signed by a trusted root')):
     pc.expect(why); pc.expect('Enter to retry '); cert(n); pc.send(''); print('ok   refused certificate:', why)
 need(not mock.seen_keys, 'key sent to an unauthenticated server')
@@ -127,6 +127,7 @@ def screen(s):                                      # replay backspaces: what is
         else: rows[-1][c:c+1] = [ch]; c += 1
     return '\n'.join(''.join(r).rstrip() for r in rows)
 need('[' not in screen(out), screen(out)); print('ok   thoughts shown, timer counts and cleans up after itself')
+out = pc.ask('calllimit', 'echo: [Automatic note'); need('[output limit reached]' in out, out)
 n = len(R[-1]['messages'])
 pc.ask('refuse', 'declined'); pc.ask('deny', 'mock says no')
 pc.ask('after', 'echo: after'); need(len(R[-1]['messages']) == n + 2, 'failed turns dropped')
@@ -248,4 +249,36 @@ for name, flags, how in (('nocfg2', ' -DNOCFG2', 'its own DHCP'), ('nodhcp', ' -
     out = pc.expect('API key: ', 150); pc.send(mock.KEY); pc.expect('model number: '); pc.off()
     need('card 0 is online' in out, f'card online without Ip4Config2:{out}')
     print(f'ok   without Ip4Config2, online and talking to the API through {how}')
-print('all passed')
+
+# Any other key talks to OpenAI's Responses API: the same conversation on a fresh stick
+img = f'{T}/oai.img'; sh(f'rm -f {img}; python3 tools/mkusb.py {T}/mock.x64 {img} {T}/mock.a64'); srv.tripped = srv.dropped = 0
+pc = PC(img); pc.expect('OpenAI API key: ', 120); pc.send('sk-proj-wrong-key-0123')
+pc.expect('HTTP 401: invalid API key'); pc.expect('API key: '); need('wrong-key' not in pc.buf, 'refused key echoed'); print('ok   OpenAI: bad key rejected')
+pc.send(mock.OKEY); out = pc.expect('model number: ')
+need(' 1  gpt-6.3-astra\n  2  gpt-6.2-astra\n  3  gpt-5.4-mini\n' in out and not re.search('healthcare|tts|4o|-20|search|chat-latest', out), out)
+pc.send('1'); pc.expect('using gpt-6.3-astra'); pc.expect('\n> '); print('ok   OpenAI: models offered, newest first')
+pc.ask('say "hi" \\ there', 'echo: say "hi" \\ there')
+tool('screen', f'returned {R0}=', error=False)
+tool('output', f'{R0}=0x2a', 'output:\nabc\\xyz', error=False)
+tool('badhex', 'expected two hex digits', error=True)
+pc.ask('both', 'Done.'); need(len(R[-1]['messages'][-1]['content']) == 2 and res(1)['is_error'], 'both')
+out = pc.ask('slow', 'worth the wait', 90)
+need('h"m' in out and re.search(r'\[thinking 1\ds', out) and 'c2ln' not in out and '[' not in screen(out), out); print('ok   OpenAI: tools, results, reasoning summaries')
+out = pc.ask('calllimit', 'echo: [Automatic note'); need('[output limit reached]' in out, out)
+n = len(R[-1]['messages'])
+pc.ask('refuse', 'declined'); pc.ask('deny', 'mock says no')
+pc.ask('after', 'echo: after'); need(len(R[-1]['messages']) == n + 2, 'failed turns dropped')
+n = len(R); out = pc.ask('drop', 'echo: drop'); need(len(R) == n + 2 and 'connection failed' not in out, out); print('ok   OpenAI: refusal, error, dropped line')
+pc.send('/new'); pc.expect('\n> ')
+pc.send('write a letter'); pc.expect('[part ready: sum]'); pc.expect('[retrying]'); pc.expect('[output limit reached]')
+pc.expect('[part ready: pad]'); pc.expect('LETTER'); raw('Dear Sam'); pc.expect('Dear Sam'); raw('\x18')
+pc.expect('Keep this app?'); pc.send(''); pc.expect('Goal done.'); pc.expect('\n> ')
+c = [(x['content'], x.get('is_error', False)) for x in results()]
+need(c[0][0].startswith('stored') and f'{R0}=0xc' in c[1][0] and c[2][1] and 'no part' in c[3][0] and c[3][1] and 'chose not to keep' in c[5][0], c)
+print('ok   OpenAI: goal -> steps -> app, through an overload and the output limit')
+pc.send('progress'); pc.expect('41 lines written'); pc.expect('Goal done.'); pc.expect('\n> '); need(results()[-1]['is_error'], 'bad JSON')
+print('ok   OpenAI: progress line; malformed arguments survived'); pc.off()
+pc = PC(img); pc.expect('model number: ', 120); pc.send('1'); pc.expect('\n> '); pc.send('die'); pc.expect('[testing'); time.sleep(2); pc.off()
+pc = PC(img); pc.expect('model number: ', 120); pc.send('1'); pc.expect('(y/n) '); pc.send('y'); pc.expect('Goal done.'); pc.expect('\n> ')
+c = [x['content'] for x in results()]; need('CRASH' in c[1] and f'{R0}=0xc' in c[2], c); pc.off()
+need(not mock.errors, mock.errors); print('ok   OpenAI: machine died mid-program; conversation resumed'); print('all passed')
