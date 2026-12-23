@@ -63,7 +63,8 @@ def name(s):                                        # nasm label -> assembler sy
 TOK = re.compile(r"'(?:[^'])*'|\"[^\"]*\"|`[^`]*`|0[xX][0-9a-fA-F_]+|0b[01_]+|[0-9][0-9a-fA-F_]*h|\d+|\$\$|\$|[A-Za-z_.?@~][\w.$@?~#]*|<<|>>|//|%%|.")
 def expr(s):                                        # -> int if it is a constant, else assembler text
     o, sym = [], False
-    for t in TOK.findall(s.replace('?', '')):
+    s = re.sub(r"('[^']*'|\"[^\"]*\"|`[^`]*`)|\?", lambda m: m.group(1) or '', s)   # nasm's ? marks, not those in quotes
+    for t in TOK.findall(s):
         if t.isspace(): continue
         b = string(t)
         if b is not None: o.append(str(int.from_bytes(b, 'little')))

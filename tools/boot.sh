@@ -26,15 +26,15 @@ if [ "$ARCH" = arm ]; then     # the same stick on a 64-bit ARM machine: BOOTAA6
     -drive if=pflash,format=raw,file="$vars" \
     -device virtio-gpu-pci -device qemu-xhci -device usb-kbd \
     -drive if=none,id=stick,format=raw,file="$img" \
-    -device usb-storage,drive=stick,removable=on,bootindex=0 \
+    -device usb-storage,id=plug,drive=stick,removable=on,bootindex=0 \
     -netdev "${NETDEV:-user,id=n}" -device virtio-net-pci,netdev=n -device virtio-rng-pci \
     -serial stdio -monitor none "$@"
 fi
-exec qemu-system-x86_64 -machine q35,smm=on${sound:+,pcspk-audiodev=snd0} $sound -cpu max -m 512 -no-reboot $display -vga std \
+exec qemu-system-x86_64 -machine q35,smm=on${sound:+,pcspk-audiodev=snd0} $sound -cpu max -smp ${SMP:-4} -m 512 -no-reboot $display -vga std \
   -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/${FW:-OVMF_CODE_4M.fd} \
   -drive if=pflash,format=raw,file="$vars" \
   -device qemu-xhci -device usb-kbd \
   -drive if=none,id=stick,format=raw,file="$img" \
-  -device usb-storage,drive=stick,removable=on,bootindex=0 \
+  -device usb-storage,id=plug,drive=stick,removable=on,bootindex=0 \
   -netdev "${NETDEV:-user,id=n}" -device "${NIC:-virtio-net-pci}",netdev=n \
   -serial stdio -monitor none "$@"

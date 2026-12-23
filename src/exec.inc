@@ -4,6 +4,7 @@ xinit:                          ; calibrate the TSC; build one stub per interrup
   rdtsc
   shl rdx,32
   lea rbx,[rax+rdx]
+  mov [t0],rbx                  ; when fumeos started, for the network report
   bs Stall,100000
   rdtsc
   shl rdx,32
@@ -68,6 +69,7 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
   call wdecoded
   mov rax,[wp]
   mov word [rax],0
+  mov byte [xname],0            ; no app the user knows
   call expand
   jc .aerr
   cmp r12d,1
@@ -97,6 +99,7 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
   call putdec
   print `s]`
   call xrun
+  call wifi_after
   jmp .report
 
 .part:                          ; check and remember, do not run
@@ -125,6 +128,11 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
 .app:
   call assemble
   jc .aerr
+  lea rsi,[p_last]              ; on the stick before it runs: /keep can save it even if it
+  mov rdi,[XBUF]                ; takes the machine down
+  mov rcx,[xsrcn]
+  call fwrite
+  call log_sync                 ; and what led to it
   call app_launch
   cmp dword [xhow],0
   jne .report
@@ -198,6 +206,11 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
   jmp .ret
 
 .report:
+%ifdef MARKS
+  mov eax,0x0104
+  mov edx,0x0000FFFF
+  call mark
+%endif
   lea rax,[rbuf]
   mov [wp],rax
   mov r12d,[xhow]
@@ -306,6 +319,14 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
   emit '(jumped or returned to an address that is not code: see rip) '
   jmp .fv
 .fw:
+  mov rax,[xcr2]
+  cmp rax,[ARENA]
+  jb .fo
+  cmp rax,[xcend]
+  jae .fo
+  emit '(wrote to its own code, which is locked: variables belong in section .data. see cr2) '
+  jmp .fv
+.fo:
   emit '(wrote outside its own memory: see cr2; nothing was damaged) '
 .fv:
   emit 'vector='
@@ -348,6 +369,48 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
   inc ecx
   cmp ecx,16
   jb .reg
+  ; the bytes at rip, so the model can read the instruction itself (even one in the firmware)
+  mov rax,[xrip]
+  mov rdx,rax
+  shl rdx,16
+  sar rdx,16
+  cmp rdx,rax                   ; not canonical
+  jne .xc9
+  cmp rax,4096
+  jb .xc9
+  cmp qword [xvec],14           ; a fault fetching the code itself
+  jne .xc0
+  mov rdx,[xcr2]
+  sub rdx,rax
+  cmp rdx,16
+  jb .xc9
+.xc0:
+  emit ' code='
+  mov rsi,[xrip]
+  mov ecx,esi
+  and ecx,4095
+  neg ecx
+  add ecx,4096                  ; not past the end of its page
+  cmp ecx,16
+  jbe .xc1
+  mov ecx,16
+.xc1:
+  mov rdi,[wp]
+  lea r8,[hexdig]
+.xc2:
+  movzx eax,byte [rsi]
+  inc rsi
+  mov edx,eax
+  shr eax,4
+  mov al,[r8+rax]
+  stosb
+  and edx,15
+  mov al,[r8+rdx]
+  stosb
+  dec ecx
+  jnz .xc2
+  mov [wp],rdi
+.xc9:
   print ` fault`
   jmp .output
 %endif
@@ -361,6 +424,7 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
   call .where
 %endif
   print ` timed out`
+  jmp .output
 .quit:
   emit 'STOPPED: the user pressed Ctrl+Q; ask what went wrong unless it is obvious'
   call .where
@@ -418,7 +482,7 @@ tool_exec:                      ; rsi = tool_use object -> rbuf, rcx = length, e
   jnz .near
 .neard:
   mov [wp],rdi
-  print `\n[rejected: bad hex]\n`
+  print `\n[rejected: it does not assemble]\n`
 .bad:
   mov eax,1
 .ret:
@@ -434,13 +498,112 @@ xregn: db 'axcxdxbxspbpsidir8r9101112131415'
 ;   48 89E5   bytes          :name  define label      ; or # comment to end of line
 ;   "text"    ASCII bytes    'text' UTF-16LE          (no terminator added)
 ;   %name     rel32          !name  rel8              &name  abs64
+%ifndef ARM
+is_asm:                         ; ZF: the source in XBUF says asm first: assembly, not hex
+  mov rsi,[XBUF]
+.l:
+  lodsb
+  cmp al,';'
+  je .com
+  test al,al
+  jz .no
+  cmp al,' '
+  jbe .l
+  mov eax,[rsi-1]
+  and eax,0xFFFFFF
+  cmp eax,'asm'
+  jne .r
+  cmp byte [rsi+2],' '
+  jbe .yes
+.no:
+  or al,1
+.r:
+  ret
+.yes:
+  cmp al,al
+  ret
+.com:
+  lodsb
+  test al,al
+  jz .no
+  cmp al,10
+  jne .com
+  jmp .l
+
+asm_text:                       ; as assemble, by asm.inc
+  call arena_clean
+  mov rax,[XBUF]
+  mov [as_src],rax
+  mov rax,[ARENA]
+  mov [xbase],rax
+  mov [as_base],rax
+  mov [as_out],rax
+  mov rcx,[aend]
+  sub rcx,rax
+  mov [as_room],rcx
+  mov qword [as_inc],0
+  mov al,[xcheck]
+  mov [as_chk],al
+  call as_run
+  jc .bad
+  test rax,rax
+  jz .empty
+  mov [xsize],rax
+  cmp byte [xcheck],0
+  jne .r                        ; CF is clear
+  mov rax,[as_tend]
+  test rax,rax
+  jz .empty
+  mov cl,[xloose]
+  xor cl,1
+  or cl,[as_dused]
+  jz .r                         ; kept from when there were no sections: code and variables are one, CF is clear
+  add rax,[ARENA]
+  add rax,4095
+  and rax,-4096
+  mov [xcend],rax
+.r:
+  ret
+.empty:
+  mov rsi,[XBUF]
+  call .e
+  db 'no code',0
+.e:
+  pop rax
+  mov [xerrmsg],rax
+  stc
+  ret
+.bad:
+  mov rax,[as_msg]
+  mov [xerrmsg],rax
+  stc
+  ret
+%endif
+
+arena_clean:                    ; nothing of the program before is left to the next. Not for a part, which is only checked
+  mov rax,[ARENA]
+  mov [xcend],rax               ; nothing locked yet
+  cmp byte [xcheck],0
+  jne .r
+  mov rdi,[ARENA]
+  mov ecx,ARENA_SIZE/8
+  xor eax,eax
+  rep stosq
+.r:
+  ret
+
 assemble:
+%ifndef ARM
+  call is_asm
+  je asm_text
+%endif
   push rbx
   push r12
   push r13
   push r14
   push r15
-  mov r12,[apos]
+  call arena_clean
+  mov r12,[ARENA]
   mov [xbase],r12
   xor r14d,r14d                 ; pass
   xor r15d,r15d                 ; label count
@@ -687,11 +850,6 @@ assemble:
   mov rax,r13
   sub rax,r12
   mov [xsize],rax
-  cmp byte [xcheck],0
-  jne .out                      ; CF is clear
-  add r13,15
-  and r13,-16
-  mov [apos],r13                ; programs stay resident
   clc
 .out:
   pop r15
@@ -708,7 +866,11 @@ assemble:
   pop rax
   jmp .err
 %endmacro
+%ifdef ARM
 asmerr .badtok,'expected two hex digits or a token'
+%else
+asmerr .badtok,'expected two hex digits or a token (for assembly, the first word of the program must be asm)'
+%endif
 asmerr .unterminated,'unterminated string'
 asmerr .dup,'duplicate label'
 asmerr .many,'too many labels'
@@ -720,7 +882,7 @@ asmerr .farw,'word@label: target out of range for this instruction, or not an in
 .full:
   pop rax                       ; .put's return address
   call .fullm
-  db 'the 4 MiB code arena is full; reboot to clear it',0
+  db 'the program is larger than 4 MiB',0
 .fullm:
   pop rax
 .err:
@@ -797,29 +959,134 @@ asmerr .farw,'word@label: target out of range for this instruction, or not an in
   a64file "arm/exec.s"
 %else
 ; Run [xbase] with faults and a deadline caught. -> [xhow] 0 returned, 1 fault, 2 timeout
-xrun:
-  push rbx
-  push rbp
-  push rsi
+%ifdef MARKS
+mk_setup:                       ; where to draw the diagnostic squares
+  mov qword [mkfb],0
+  bs LocateProtocol,@g_gop,0,@gop
+  test rax,rax
+  jnz .r
+  mov rax,[gop]
+  mov rax,[rax+24]              ; mode
+  mov rdx,[rax+24]
+  mov [mkfb],rdx
+  mov rax,[rax+8]               ; info
+  mov eax,[rax+32]              ; pixels per scan line
+  shl eax,2
+  mov [mkstride],rax
+.r: ret
+mark:                           ; eax = square 0.., edx = colour; keeps every register and flag
+  pushfq
+  push rax
+  push rcx
   push rdi
-  push r12
-  push r13
-  push r14
-  push r15
-  lea rdi,[outbuf]
+  push rsi
+  cld
+  mov rdi,[mkfb]
+  test rdi,rdi
+  jz .r
+  push rax
+  movzx eax,al
+  imul eax,24*4
+  add eax,16*4
+  add rdi,rax
+  pop rax
+  movzx eax,ah                  ; row
+  imul eax,24
+  add eax,16
+  imul rax,[mkstride]
+  add rdi,rax
+  mov esi,16
+.row:
+  push rdi
+  mov ecx,16
+  mov eax,edx
+  rep stosd
+  pop rdi
+  add rdi,[mkstride]
+  dec esi
+  jnz .row
+.r:
+  pop rsi
+  pop rdi
+  pop rcx
+  pop rax
+  popfq
+  ret
+mkbits:                         ; ah = row, rdx = value, ecx = bits: white 1, dark grey 0, high bit first
+  push rax
+  push rcx
+  push rdx
+  push rsi
+  mov rsi,rdx
+  mov al,0
+.b:
+  test ecx,ecx
+  jz .d
+  dec ecx
+  mov edx,0x00303030
+  bt rsi,rcx
+  jnc .z
+  mov edx,0x00FFFFFF
+.z:
+  call mark
+  inc al
+  jmp .b
+.d:
+  pop rsi
+  pop rdx
+  pop rcx
+  pop rax
+  ret
+%endif
+%ifndef ARM
+irq_done:                       ; a program died in, or on the way into, an interrupt: tell the interrupt
+  mov ecx,0x1B                  ; controller it is over, or it holds back the clock's from now on. IF off
+  rdmsr
+  bt eax,11
+  jnc .r                        ; off
+  shl rdx,32
+  mov rsi,rax
+  or rsi,rdx
+  and rsi,-4096
+  mov r8d,eax
+  mov edi,16                    ; one of each priority at most
+.l:
+  xor edx,edx
+  mov ecx,0x810                 ; what is in service, 8 words
+.w:
+  bt r8d,10                     ; as MSRs, or as memory
+  jnc .mem
+  push rdx
+  rdmsr
+  pop rdx
+  jmp .got
+.mem:
+  mov eax,ecx
+  and eax,15
+  shl eax,4
+  mov eax,[rsi+rax+0x100]
+.got:
+  or edx,eax
+  inc ecx
+  cmp ecx,0x818
+  jb .w
+  test edx,edx
+  jz .r
+  bt r8d,10
+  jnc .meme
   xor eax,eax
-  mov ecx,OUT_SIZE/8
-  rep stosq
-  mov [xhow],rax
-  mov [xkill],rax
-  mov rax,[secs]
-  test rax,rax                  ; 0: an app, no time limit
-  jz .nodog
-  add rax,30
-  bs SetWatchdogTimer,rax,0x10000,0,0   ; backstop: code that spins with interrupts off
-.nodog:
-  call prot_build
-  cli
+  xor edx,edx
+  mov ecx,0x80B
+  wrmsr
+  jmp .n
+.meme:
+  mov dword [rsi+0xB0],0
+.n:
+  dec edi
+  jnz .l
+.r: ret
+%endif
+idt_build:                      ; our table: the firmware's, every present gate through our stubs. Interrupts off
   sidt [oidt]
   lea rsi,[idt]
   mov rdi,rsi
@@ -863,6 +1130,63 @@ xrun:
   mov word [nidt],4095
   lea rax,[idt]
   mov [nidt+2],rax
+  ret
+
+xrun:
+  push rbx
+  push rbp
+  push rsi
+  push rdi
+  push r12
+  push r13
+  push r14
+  push r15
+  lea rdi,[outbuf]
+  xor eax,eax
+  mov ecx,OUT_SIZE/8
+  rep stosq
+  mov [xhow],rax
+  mov [xkill],rax
+  mov [xstop],rax
+%ifndef ARM
+  call ask_start
+  xor eax,eax
+%endif
+%ifndef ARM                     ; ARM: programs run on the firmware's stack
+  mov rdi,[pstk]
+  mov ecx,PSTK_SIZE/8
+  rep stosq
+  mov [xcalled],al              ; the registers it starts with are set below
+%endif
+%ifdef ARM                      ; programs here can mask interrupts: a watchdog as backstop.
+  mov rax,[secs]                ; On x86 the protected core refuses cli, and arming the
+  test rax,rax                  ; watchdog on a Mac left its Wi-Fi dead after test runs
+  jz .nodog
+  add rax,30
+  bs SetWatchdogTimer,rax,0x10000,0,0
+.nodog:
+%endif
+  call prot_build
+%ifndef ARM
+  call lim_build
+%endif
+%ifdef MARKS
+  cmp byte [noprot],0
+  je .pk
+  mov byte [xprot],0
+.pk:
+  call mk_setup
+  xor eax,eax
+  mov edx,0x000000FF            ; square 1 blue: protected run starting (white: unprotected)
+  cmp byte [xprot],0
+  jne .pb
+  mov edx,0x00FFFFFF
+.pb:
+  call mark
+%endif
+  call fc_apart                 ; an open fumefs is closed if nothing keeps this program from it
+  cli
+  call idt_build
 
   rdtsc
   shl rdx,32
@@ -875,6 +1199,12 @@ xrun:
   or rax,-1
 .dl:
   mov [xdeadline],rax
+  mov rbx,rax
+  mov rax,[tschz]
+  lea rax,[rax+rax*2]           ; firmware calls get 3 s more before they are cut off too
+  add rax,rbx
+  cmovc rax,rbx                 ; no limit stays no limit
+  mov [xdead2],rax
   mov [xrsp0],rsp
   and rsp,-16
   mov [xrsp2],rsp
@@ -885,17 +1215,80 @@ xrun:
   mov rsp,[pstktop]
   sti
   mov rcx,[IMG]
-  mov rdx,[ST]
+  lea rdx,[ptab]
   lea r8,[outbuf]
   mov r9d,OUT_SIZE
   lea r10,[svct]
+  mov rax,cr4
+  mov [oscr4],rax
   sub rsp,32
+%ifdef MARKS
+  mov eax,1
+  mov edx,0x0000FF00            ; square 2 green: about to enter the program
+  call mark
+  mov rcx,[IMG]
+  lea rdx,[ptab]
+%endif
+  fxrstor [fxclean]             ; and nothing of ours in the registers it is not told about
+  bt dword [oscr4],18           ; the upper halves of the ymm registers, where they are in use
+  jnc .noavx
+  push rcx
+  push rdx
+  xor ecx,ecx
+  xgetbv
+  pop rdx
+  pop rcx
+  test al,4
+  jz .noavx
+  db 0xC5,0xFC,0x77             ; vzeroall
+.noavx:
+  xor eax,eax
+  xor ebx,ebx
+  xor ebp,ebp
+  xor esi,esi
+  xor edi,edi
+  xor r11d,r11d
+  xor r12d,r12d
+  xor r13d,r13d
+  xor r14d,r14d
+  xor r15d,r15d
   call [xbase]
 xreturn:
   mov [xregs],rax
 xabort:                         ; every way out of a program leads here
   cli
   cld
+%ifdef MARKS
+  mov eax,4
+  mov edx,0x00FF0000            ; square 5 red: back in fumeos
+  call mark
+  mov eax,0x0200                ; row 3: the last fault's vector
+  mov rdx,[mkvec]
+  mov ecx,8
+  call mkbits
+  mov eax,0x0300                ; row 4: where it was, low 32 bits
+  mov rdx,[mkrip]
+  mov ecx,32
+  call mkbits
+  mov eax,0x0400                ; row 5: how the run ended (1 fault, 2 time, 3 Ctrl+Q)
+  movzx edx,byte [xhow]
+  mov ecx,4
+  call mkbits
+  mov eax,0x0500                ; row 6: the firmware's task register
+  movzx edx,word [otr]
+  mov ecx,16
+  call mkbits
+  mov eax,0x0600                ; row 7: the fault's place inside fumeos, all ones if outside
+  mov rdx,[mkrip]
+  lea rcx,[image]
+  sub rdx,rcx
+  cmp rdx,image_size
+  jb .mkin
+  mov edx,0xFFFF
+.mkin:
+  mov ecx,16
+  call mkbits
+%endif
   mov byte [xactive],0
   cmp byte [xprot],0
   je .stack
@@ -904,14 +1297,51 @@ xabort:                         ; every way out of a program leads here
 .stack:
   mov rsp,[xrsp2]
   call prot_leave
+%ifdef MARKS
+  mov eax,0x0100
+  mov edx,0x0000FFFF
+  call mark
+%endif
   lidt [oidt]
+%ifndef ARM
+%ifndef NOEOI                   ; tests: without it, the clock stops
+  call irq_done
+%endif
+%endif
   fninit
   mov dword [evidx],0x1F80
   ldmxcsr [evidx]
+%ifdef MARKS
+  mov eax,0x0101
+  mov edx,0x0000FFFF
+  call mark
+%endif
   bs RaiseTPL,31                ; whatever level it died at, come back to application level
   bs RestoreTPL,4
+%ifdef MARKS
+  mov eax,0x0102
+  mov edx,0x0000FFFF
+  call mark
+%endif
   sti
   bs SetWatchdogTimer,0,0,0,0
+%ifndef ARM
+  call lim_end
+  cmp byte [gt_on],0            ; our own console: draw it again over whatever the program left
+  je .ccx
+  call gt_after
+  jmp .cc
+.ccx:
+%endif
+  cmp qword [ccp],0             ; a program may have put a Mac's screen in graphics mode: text again
+  je .cc
+  proto CCSetMode,[ccp],0
+.cc:
+%ifdef MARKS
+  mov eax,0x0103
+  mov edx,0x0000FFFF
+  call mark
+%endif
   mov rsp,[xrsp0]
   pop r15
   pop r14

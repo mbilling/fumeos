@@ -8,6 +8,12 @@
   stc
   ret
 %endmacro
+%macro nstep 1                  ; name the connection step about to be taken, for ndiag
+  call %%o
+  db %1,0
+%%o:
+  pop qword [nstepn]
+%endmacro
 %macro nsoft 1+                 ; the same, for a failure that trying again may cure
   call %%o
   db %1,0
@@ -18,8 +24,8 @@
   ret
 %endmacro
 
-find_tcp:                       ; handles offering TCP -> [nh],[hbuf], rax status
-  bs LocateHandleBuffer,2,@g_tcpsb,0,@nh,@hbuf
+find_tcp:                       ; handles offering TCP (or for our own, the card) -> [nh],[hbuf], rax status
+  bs LocateHandleBuffer,2,[nguidp],0,@nh,@hbuf
   ret
 
 net_init:                       ; CF on failure
@@ -40,10 +46,37 @@ net_init:                       ; CF on failure
   mov ecx,D_COUNT
   rep stosq
   mov qword [ustatic],0
+  mov qword [nfresh],0
+  mov byte [own],0              ; whose TCP/IP: ours if \fumeos\ownnet says so
+  lea rsi,[p_own]
+  lea rdi,[netline]
+  mov ecx,8
+  call fread
+  jc .fwn
+  mov byte [own],1
+.fwn:
+%ifdef OWNNET
+  mov byte [own],1
+%endif
+  cmp byte [bcmon],0            ; our own Wi-Fi driver: our own TCP/IP on it, always
+  je .gn
+  mov byte [own],1
+.gn:
+  lea rax,[g_tcpsb]
+  cmp byte [own],0
+  je .gd
+  lea rax,[g_snp]
+.gd:
+  mov [nguidp],rax
   call find_tcp
   test rax,rax
   jz .have
-  ; fast boot may have skipped the NIC: bind every driver to everything, look again
+  mov qword [nfresh],1          ; the card's driver starts only now: Wi-Fi has yet to join
+  ; fast boot may have skipped the NIC: bind every driver to everything, look again.
+  ; A Wi-Fi driver (Apple's Broadcom) brings its card up in the background, seconds later,
+  ; and the network stack binds only when asked again: keep at it for a while
+  xor r12d,r12d                 ; seconds waited
+.again:
   bs LocateHandleBuffer,0,0,0,@nh,@hbuf
   test rax,rax
   jnz .nonet
@@ -55,15 +88,139 @@ net_init:                       ; CF on failure
   inc rbx
   cmp rbx,[nh]
   jb .conn
+  bs FreePool,[hbuf]
   call find_tcp
   test rax,rax
   jz .have
+%ifndef NETWAIT
+  %define NETWAIT 30
+%endif
+  cmp r12d,NETWAIT
+  jae .nonet
+  print `\r  waiting for the network card's driver: `
+  mov eax,r12d
+  call putdec
+  print ` s `
+  inc r12d
+  cmp byte [ontrial],0          ; a try: its tracks on the stick now and then
+  je .st
+  test r12d,3
+  jnz .st
+  call log_sync
+.st:
+%ifdef ARM
+  bs Stall,1000000
+%else
+  mov ecx,1000000
+  call ui_stall
+%endif
+  jmp .again
 .nonet:
+  test r12d,r12d
+  jz .nn
+  print `\n`
+.nn:
   print `this firmware offers no TCP on any network card.\nEnable the UEFI network stack (often under PXE) in setup.\n`
   jmp .fail
 
+.ownhave:                       ; our own TCP/IP, on the card itself
+  cmp byte [bcmon],0            ; Apple's driver no longer has the chip: not a word to it
+  jne .ob
+  call net_cards
+  call wifi_auto
+.ob:
+  call own_open
+  jnc .owned
+  print `  our own TCP/IP cannot use the card; the firmware's, then\n`
+  mov byte [own],0
+  lea rax,[g_tcpsb]
+  mov [nguidp],rax
+  call find_tcp
+  test rax,rax
+  jnz .nonet
+  jmp .fwhave
+.owned:
+  mov qword [ustatic],1         ; connections name the address and gateway themselves
+  mov qword [nsaved],0
+  lea rsi,[p_net]
+  lea rdi,[netline]
+  mov ecx,63
+  call fread
+  jc .odh
+  lea rdi,[netline]
+  mov byte [rdi+rax],0
+  mov rsi,rdi
+  call parse_net
+  jc .odh
+  mov qword [nsaved],1
+.odh:
+  mov ecx,30                    ; a full wait, unless an address is saved and Wi-Fi was already on
+  cmp qword [nsaved],0
+  je .odw
+  cmp qword [nfresh],0
+  jne .odw
+  mov ecx,15
+.odw:
+  call own_dhcp
+  jc .ownno
+.ownadr:
+  print `\r  card `
+  mov rax,[owncard]
+  call putdec
+  print ` has address `
+  lea rsi,[mysta]
+  call putip
+  print `                         \n`
+  call flush
+  clc
+  jmp .out
+.ownno:
+  print `\n`
+  cmp qword [nsaved],0
+  je .ownask
+  lea rsi,[netline]
+  call parse_net
+  print `  no address from DHCP; using the address saved in \\fumeos.net\n`
+  jmp .manual
+.ownask:
+  print `  no address from DHCP on card `
+  mov rax,[owncard]
+  call putdec
+  print `\n`
+  jmp .ask
+
 .have:
+%ifndef ARM
+  cmp byte [bcmon],0
+  jne .isours
+  call bcm_auto                 ; a saved network and a chip we can drive: our own driver
+  jc .theirs
+  jmp .ours
+.isours:
+  cmp byte [bfresh],0           ; just started, address and all
+  jne .ours
+  call bcm_alive
+  jnc .theirs
+  call bcm_again
+  jc .fail
+.ours:
+  mov byte [bfresh],0
+  mov byte [own],1
+  mov qword [ustatic],1
+  mov qword [nsaved],0
+  mov qword [owncard],0
+  jmp .ownadr
+.theirs:
+  call bcm_find                 ; Apple's driver after all: not with the other cores busy
+  jc .notbcm
+  call ui_halt
+.notbcm:
+%endif
+  cmp byte [own],0
+  jne .ownhave
+.fwhave:
   call net_cards                ; say what the firmware offers, one line per card
+  call wifi_auto                ; a Wi-Fi network saved with /join: on it, or join it now
   mov r12d,300                  ; 30 s on the cards there are
   mov byte [nround],0
   mov qword [nsaved],0
@@ -78,7 +235,9 @@ net_init:                       ; CF on failure
   call parse_net
   jc .round
   mov qword [nsaved],1
-  mov r12d,50                   ; then DHCP gets 5 s, in case this is another network
+  cmp qword [nfresh],0          ; a Wi-Fi driver just started joins slowly: the full wait first
+  jne .round
+  mov r12d,150                  ; then DHCP gets 15 s (Wi-Fi may have only just joined), in case this is another network
   mov byte [nround],1
 .round:
   mov dword [ntick],0
@@ -119,7 +278,12 @@ net_init:                       ; CF on failure
   inc rbx
   cmp rbx,[nh]
   jb .nic
+%ifdef ARM
   bs Stall,100000
+%else
+  mov ecx,100000
+  call ui_stall
+%endif
   inc dword [ntick]
   mov eax,[ntick]               ; once a second: how long it has been
   xor edx,edx
@@ -159,13 +323,98 @@ net_init:                       ; CF on failure
   mov r12d,200                  ; 20 s more
   jmp .round
 .gaveup:
+  call upd_nettrouble
   cmp qword [nsaved],0
   je .report
+  print `  no address from DHCP:\n`
+  call net_codes
   print `  using the address saved in \\fumeos.net\n`
   jmp .manual
 .report:
   print `  no address from DHCP on any card. Now:\n`
   call net_cards
+  call net_codes
+  print `  "link down" means no cable, or Wi-Fi the firmware has not joined.\n  A wired port is the surest way; on a Mac, Apple's Thunderbolt or USB Ethernet adapter.\n`
+.ask:                           ; or the user names a free address on the network
+  print `  Type an address for this machine as address/prefix gateway,\n  e.g. 192.168.1.155/24 192.168.1.1 (saved for next time), or just Enter: `
+  lea rdi,[netline]
+  mov ecx,63
+  xor edx,edx
+  call readline
+  test rax,rax
+  jz .fail
+  mov rbx,rax
+  lea rsi,[netline]
+  call parse_net
+  jnc .save
+  print `  could not read that\n`
+  jmp .ask
+.save:
+  lea rsi,[p_net]
+  lea rdi,[netline]
+  mov rcx,rbx
+  call fwrite
+.manual:
+  mov qword [ustatic],1         ; connections name the address and gateway themselves
+  mov rax,[hbuf]
+  mov r13,[rax]                 ; on the first card
+  xor ebx,ebx
+  jmp .upd
+.fail:
+  stc
+  jmp .out
+.upd:                           ; the firmware configured it itself
+  push rbx
+  print `\r  card `
+  pop rax
+  call putdec
+  print ` is online                                \n`
+  call flush
+  cmp byte [own],0
+  jne .ownup
+  bs HandleProtocol,r13,@g_tcpsb,@tcpsb
+  test rax,rax
+  jnz .fail
+.ownup:
+  mov dword [dnsip],0           ; no DHCP details to read: the public resolver it is
+  clc
+  jmp .out
+.up:
+  push rbx
+  print `\r  card `
+  pop rax
+  push rax
+  call putdec
+  print ` has address `
+  pop rbx
+  xor ebx,ebx
+.ip:
+  lea rsi,[ipinfo+104]
+  movzx eax,byte [rsi+rbx]
+  call putdec
+  inc ebx
+  cmp ebx,4
+  je .ipd
+  mov eax,'.'
+  call outc
+  jmp .ip
+.ipd:
+  mov eax,10
+  call outc
+  call flush
+  bs HandleProtocol,r13,@g_tcpsb,@tcpsb
+  test rax,rax
+  jnz .fail
+  mov qword [ipsz],64           ; DNS servers, if DHCP named any
+  proto IpGetData,[ipcfg],4,@ipsz,@dnsip
+  clc
+.out:
+  pop r13
+  pop r12
+  pop rbx
+  ret
+
+net_codes:                      ; what each way onto the network answered, one line each
   print `  Ip4Config2 `
   mov rax,[d_cfg2]
   call putst
@@ -203,81 +452,6 @@ net_init:                       ; CF on failure
   mov rax,[d_tcp]
   call putst
   print `\n`
-  print `  "link down" means no cable, or Wi-Fi the firmware has not joined.\n  A wired port is the surest way; on a Mac, Apple's Thunderbolt or USB Ethernet adapter.\n`
-.ask:                           ; or the user names a free address on the network
-  print `  Type an address for this machine as address/prefix gateway,\n  e.g. 192.168.1.155/24 192.168.1.1 (saved for next time), or just Enter: `
-  lea rdi,[netline]
-  mov ecx,63
-  xor edx,edx
-  call readline
-  test rax,rax
-  jz .fail
-  mov rbx,rax
-  lea rsi,[netline]
-  call parse_net
-  jnc .save
-  print `  could not read that\n`
-  jmp .ask
-.save:
-  lea rsi,[p_net]
-  lea rdi,[netline]
-  mov rcx,rbx
-  call fwrite
-.manual:
-  mov qword [ustatic],1         ; connections name the address and gateway themselves
-  mov rax,[hbuf]
-  mov r13,[rax]                 ; on the first card
-  xor ebx,ebx
-  jmp .upd
-.fail:
-  stc
-  jmp .out
-.upd:                           ; the firmware configured it itself
-  push rbx
-  print `\r  card `
-  pop rax
-  call putdec
-  print ` is online                                \n`
-  call flush
-  bs HandleProtocol,r13,@g_tcpsb,@tcpsb
-  test rax,rax
-  jnz .fail
-  mov dword [dnsip],0           ; no DHCP details to read: the public resolver it is
-  clc
-  jmp .out
-.up:
-  push rbx
-  print `\r  card `
-  pop rax
-  push rax
-  call putdec
-  print ` has address `
-  pop rbx
-  xor ebx,ebx
-.ip:
-  lea rsi,[ipinfo+104]
-  movzx eax,byte [rsi+rbx]
-  call putdec
-  inc ebx
-  cmp ebx,4
-  je .ipd
-  mov eax,'.'
-  call outc
-  jmp .ip
-.ipd:
-  mov eax,10
-  call outc
-  call flush
-  bs HandleProtocol,r13,@g_tcpsb,@tcpsb
-  test rax,rax
-  jnz .fail
-  mov qword [ipsz],64           ; DNS servers, if DHCP named any
-  proto IpGetData,[ipcfg],4,@ipsz,@dnsip
-  clc
-.out:
-  pop r13
-  pop r12
-  pop rbx
   ret
 
 net_default:                    ; r13 = a card the newer service cannot set up. CF until usable.
@@ -340,7 +514,26 @@ net_default:                    ; r13 = a card the newer service cannot set up. 
   mov eax,[dhmode]
   mov [d_dhstate],rax
   cmp eax,4                     ; Dhcp4Bound
-  jne .probe
+  je .bound
+  cmp eax,2                     ; stopped or not started: again
+  jb .redo
+  jne .probe                    ; requesting, renewing: at work
+  ; selecting: asking for an offer
+  inc qword [dhsel]
+  cmp qword [dhsel],8           ; 8 s without one: the request may have gone out before the
+  jb .probe                     ; Wi-Fi link was keyed, and it gave up on the card. Again
+.redo:                          ; stopped, or never got going: start it again
+  mov qword [dhsel],0
+  proto DhStop,[dhc]
+  lea rdi,[dhcfgd]
+  xor eax,eax
+  mov ecx,9
+  rep stosq
+  proto DhConfigure,[dhc],@dhcfgd
+  proto DhStart,[dhc],[evd3]
+  mov [d_dhst],rax
+  jmp .probe
+.bound:
   mov eax,[dhmode+80]           ; ClientAddress
   mov [mysta],eax
   mov eax,[dhmode+124]          ; SubnetMask
@@ -715,17 +908,25 @@ wait_ev:                        ; rsi=event, rcx=seconds. CF on timeout or Esc.
   mov rdi,rcx
   bs SetTimer,[evt],2,rdi
 .l:
+%ifndef ARM
+  call ui_tick
+%endif
   proto TcpPoll,[tcp]
   bs CheckEvent,rsi
   test rax,rax
   jz .ok
+  cmp byte [nquiet],0           ; the dev link asks while the prompt waits: keys are for it
+  jne .t
   proto ReadKeyStroke,[CONIN],@keystroke
   test rax,rax
   jnz .t
   cmp word [keystroke],23
   jne .t
+.stop:
   nfail 'cancelled'
 .t:
+  call svc_late
+  jc .stop
   call tick
   bs CheckEvent,[evt]
   test rax,rax
@@ -736,6 +937,14 @@ wait_ev:                        ; rsi=event, rcx=seconds. CF on timeout or Esc.
   ret
 
 tcp_open:                       ; eax = IPv4 address, ecx = port. CF on failure.
+%ifndef ARM
+  cmp byte [bcmon],0
+  je .nb
+  call bcm_quick
+.nb:
+%endif
+  cmp byte [own],0
+  jne own_tcp_open
   mov [tcfg+2+12],eax
   mov [tcfg+2+16],cx
   mov ax,[lport]                ; the firmware would reuse one port, colliding with the
@@ -759,12 +968,15 @@ tcp_open:                       ; eax = IPv4 address, ecx = port. CF on failure.
   mov [child],rax
   bs CheckEvent,[evc]           ; clear anything stale
   bs CheckEvent,[evio]
+  nstep 'new connection'
   proto CreateChild,[tcpsb],@child
   test rax,rax
   jnz .bad0
+  nstep 'its protocol'
   bs HandleProtocol,[child],@g_tcp,@tcp
   test rax,rax
   jnz .bad
+  nstep 'configure'
   proto TcpConfigure,[tcp],@tcfg
   test rax,rax
   jnz .bad
@@ -776,25 +988,258 @@ tcp_open:                       ; eax = IPv4 address, ecx = port. CF on failure.
 .conn:
   mov rax,[evc]
   mov [ctok],rax
+  nstep 'connect'
   proto TcpConnect,[tcp],@ctok
   test rax,rax
   jnz .bad
   mov rsi,[evc]
   mov ecx,20
+  cmp byte [nquiet],0
+  je .cw
+  mov ecx,[nqwait]              ; a computer on this network answers soon, or is away
+.cw:
   call wait_ev
   jc .undo
-  cmp qword [ctok+8],0
-  je wait_ev.ok
+  mov rax,[ctok+8]
+  test rax,rax
+  jz wait_ev.ok
 .bad:
+  mov [tcpwhy],rax
+  call ndiag
   call tcp_close
+  nsoft 'could not connect'
 .bad0:
+  mov [tcpwhy],rax
+  call ndiag
   nsoft 'could not connect'
 .undo:
+  xor eax,eax
+  mov [tcpwhy],rax
+  call ndiag
   call tcp_close
   stc
   ret
 
+ndiag:                          ; rax = EFI status, 0 for no answer: which step failed, and how things stand
+  cmp byte [nquiet],0
+  je .say
+  ret
+.say:
+  push rax
+  print `\n  [port `
+  movzx eax,word [tcfg+2+16]
+  call putdec
+  print `, `
+  mov rsi,[nstepn]
+  call puts
+  pop rax
+  test rax,rax
+  jnz .e
+  print `: no answer`
+  jmp .m
+.e:
+  and eax,255
+  push rax
+  print `: error `
+  pop rax
+  call putdec
+.m:
+  print `; up `                 ; minutes since fumeos started
+  rdtsc
+  shl rdx,32
+  or rax,rdx
+  sub rax,[t0]
+  xor edx,edx
+  mov rcx,[tschz]
+  div rcx
+  xor edx,edx
+  mov ecx,60
+  div ecx
+  call putdec
+  print ` min`
+  cmp qword [child],0
+  je .x
+  proto 0,[tcp],@tstate,0,@ipmd,0,@snpmd   ; TCP4 GetModeData: its state, the IP and link below it
+  test rax,rax
+  jnz .x
+  print `; tcp state `
+  mov eax,[tstate]
+  call putdec
+  print `, address `
+  lea rsi,[ipmd+14]
+  call putip
+  print `/`
+  lea rsi,[ipmd+18]
+  call putip
+  print ` configured `
+  movzx eax,byte [ipmd+36]
+  call putdec
+  mov ecx,[ipmd+56]             ; the routes: subnet/mask>gateway
+  cmp ecx,4
+  jbe .rc
+  mov ecx,4
+.rc:
+  mov rsi,[ipmd+64]
+.rt:
+  test ecx,ecx
+  jz .lk
+  test rsi,rsi
+  jz .lk
+  mov eax,[rsi+8]               ; the router, for gw_probe
+  test eax,eax
+  jz .ng
+  mov [lastgw],eax
+.ng:
+  push rcx
+  push rsi
+  print `, route `
+  mov rsi,[rsp]
+  call putip
+  print `/`
+  mov rsi,[rsp]
+  add rsi,4
+  call putip
+  print `>`
+  mov rsi,[rsp]
+  add rsi,8
+  call putip
+  pop rsi
+  pop rcx
+  add rsi,12
+  dec ecx
+  jmp .rt
+.lk:
+  print `, link `
+  movzx eax,byte [snpmd+652]
+  call putdec
+  print ` (known `
+  movzx eax,byte [snpmd+651]
+  call putdec
+  print `), card state `
+  mov eax,[snpmd]
+  call putdec
+.x:
+  print `]`
+  ret
+
+putip:                          ; rsi = four bytes -> a.b.c.d
+  push rbx
+  xor ebx,ebx
+.l:
+  movzx eax,byte [rsi+rbx]
+  push rsi
+  call putdec
+  pop rsi
+  inc ebx
+  cmp ebx,4
+  je .r
+  push rsi
+  print `.`
+  pop rsi
+  jmp .l
+.r:
+  pop rbx
+  ret
+
+dns_save:                       ; remember the host's address on the stick, for when lookups fail
+  lea rsi,[dnsc+4]              ; the same as last time: nothing to write
+  mov rdi,[host]
+  call streq
+  jne .w
+  mov eax,[hostip]
+  cmp eax,[dnsc]
+  je .r
+.w:
+  mov eax,[hostip]
+  mov [dnsc],eax
+  lea rdi,[dnsc+4]
+  mov rsi,[host]
+  mov ecx,70
+.c:
+  lodsb
+  stosb
+  test al,al
+  jz .z
+  dec ecx
+  jnz .c
+.z:
+  mov byte [rdi],0
+  lea rsi,[p_dns]
+  lea rdi,[dnsc]
+  mov ecx,76
+  call fwrite
+.r: ret
+
+dns_old:                        ; -> [hostip] = the address saved for this host. CF if none
+  lea rsi,[p_dns]
+  lea rdi,[dnsc]
+  mov ecx,76
+  call fread
+  jc .r
+  mov byte [dnsc+75],0
+  lea rsi,[dnsc+4]
+  mov rdi,[host]
+  call streq
+  jne .no
+  mov eax,[dnsc]
+  test eax,eax
+  jz .no
+  mov [hostip],eax
+  clc
+  ret
+.no:
+  stc
+.r: ret
+
+streq:                          ; rsi, rdi = asciz: ZF if equal
+  push rsi
+  push rdi
+.l:
+  mov al,[rsi]
+  cmp al,[rdi]
+  jne .r
+  inc rsi
+  inc rdi
+  test al,al
+  jnz .l
+.r:
+  pop rdi
+  pop rsi
+  ret
+
+gw_probe:                       ; the lookup failed: does the router answer at all?
+  mov eax,[lastgw]
+  cmp qword [ustatic],0
+  je .g
+  mov eax,[mygw]
+.g:
+  test eax,eax
+  jz .r
+  mov [probeip],eax
+  print `\n  [does the router `
+  lea rsi,[probeip]
+  call putip
+  print ` answer? `
+  mov eax,[probeip]
+  mov ecx,80                    ; a refusal is an answer too: something is there
+  call tcp_open
+  jnc .yes
+  movzx eax,byte [tcpwhy]       ; the status's code, without its error bit
+  cmp eax,104                   ; connection closed, reset or refused
+  jb .no
+  cmp eax,106
+  ja .no
+.yes:
+  call tcp_close
+  print `\n  yes: the network works, the name servers do not]`
+  ret
+.no:
+  print `\n  no: the network itself is not getting through]`
+.r: ret
+
 tcp_close:                      ; drops the connection and anything outstanding
+  cmp byte [own],0
+  jne own_tcp_close
   cmp qword [child],0
   je .r
   proto TcpConfigure,[tcp],0
@@ -803,6 +1248,8 @@ tcp_close:                      ; drops the connection and anything outstanding
 .r: ret
 
 tcp_send:                       ; rsi, rcx
+  cmp byte [own],0
+  jne own_tcp_send
   mov [txd+24],rsi
   mov [txd+4],ecx
   mov [txd+16],ecx
@@ -823,9 +1270,12 @@ tcp_send:                       ; rsi, rcx
   jne tcp_lost
 .r: ret
 tcp_lost:
+  mov byte [nclosed],1
   nsoft 'the connection was closed early'
 
 rx_need:                        ; have at least rcx bytes in rxb
+  cmp byte [own],0
+  jne own_rx_need
   push rbx
   mov rbx,rcx
 .l:
@@ -883,17 +1333,39 @@ resolve:                        ; -> [hostip], CF on failure
   test eax,eax
   jz .public
   call .ask
-  jnc .have
+  jnc .new
 .public:
   mov eax,0x01010101            ; the DHCP server's resolver may not speak TCP
   call .ask
-  jnc .have
+  jnc .new
+  cmp byte [ugen],0             ; somebody else's host: we know no more
+  jne .unk
+  call dns_old                  ; no answer: the address it had last time, if we know it
+  jnc .old
+  call gw_probe                 ; and is it the names, or the network?
   nsoft 'could not look up the API host'
+.unk:
+  nsoft 'no address found for that name'
+.old:
+  print `\n  [could not look up the API host; using the address it had before, `
+  lea rsi,[hostip]
+  call putip
+  print `]`
+  jmp .have
+.new:
+  cmp byte [ugen],0
+  jne .have
+  call dns_save
 .have:
   clc
   ret
 .ask:
+%ifdef DNSFAIL                  ; tests: every name server refuses
+  mov eax,0x0202000A
+  mov ecx,9
+%else
   mov ecx,53
+%endif
   call tcp_open
   jc .r
   lea rdi,[txb]
@@ -994,6 +1466,8 @@ resolve:                        ; -> [hostip], CF on failure
 .nr: ret
 
 %include "tls.inc"
+%include "ip.inc"
+%include "bcm.inc"
 
 ; ---- HTTP/1.1 ----
 ; rsi=path; rdi=body (0: GET), rcx=length; rdx=byte sink for a 200 response.
@@ -1018,11 +1492,29 @@ http_do:
   mov [linen],rax
   mov byte [ckst],4
   mov [phase],rax
+  mov [nclosed],al
+  cmp byte [insvc],0
+  jne .nobusy
   call busy_start
+.nobusy:
+  cmp byte [ugen],0
+  jne .user
   call resolve
   jc .fail
+.tls:
   call tls_open
   jc .fail
+  jmp .conn
+.user:
+  call user_resolve
+  jc .fail
+  cmp byte [uhttp],0
+  je .tls
+  mov eax,[hostip]
+  mov ecx,[uport]
+  call tcp_open
+  jc .fail
+.conn:
   push qword [wp]               ; request head
   lea rax,[head]
   mov [wp],rax
@@ -1038,7 +1530,23 @@ http_do:
   emit {' HTTP/1.1',13,10,'Host: '}
   mov rsi,[host]
   call wstr
+  cmp byte [ugen],0
+  je .ua
+  mov eax,[uport]
+  cmp eax,443
+  je .ua
+  cmp eax,80
+  je .ua
+  emit ':'
+  mov eax,[uport]
+  call wdec
+.ua:
   emit {13,10,'User-Agent: fumeos/0.1',13,10,'Connection: close',13,10}
+  cmp byte [ugen],0             ; the API key is for the API alone
+  je .auth
+  emit 'Accept: */*'
+  jmp .endh
+.auth:
   cmp qword [oai],0
   jne .bearer
   emit {'anthropic-version: 2026-10-21',13,10,'x-api-key: '}
@@ -1059,27 +1567,49 @@ http_do:
   pop qword [wp]
   lea rsi,[head]
   sub rcx,rsi
-  mov al,23
-  call tls_send
+  call .send
   jc .fail
   test r12,r12
   jz .read
   mov rsi,r12
   mov rcx,r13
-  mov al,23
-  call tls_send
+  call .send
   jc .fail
 .read:
   cmp byte [hdone],0
   jne .ok
+  mov al,[ugen]
+  and al,[uhttp]
+  jnz .raw
   call tls_next                 ; al=type rsi rcx
-  jc .fail
+  jc .ended
   cmp al,22                     ; session tickets
   je .read
   cmp al,23
   jne .fail
   call feed
   jmp .read
+.raw:                           ; not encrypted
+  mov ecx,1
+  call rx_need
+  jc .ended
+  lea rsi,[rxb]
+  mov rcx,[rxn]
+  call feed
+  mov rcx,[rxn]
+  call rx_drop
+  jmp .read
+.ended:                         ; a body of no stated length lasts until the server hangs up
+  cmp byte [ugen],0
+  je .fail
+  cmp byte [nclosed],0
+  je .fail
+  cmp byte [ckst],4
+  je .fail
+  cmp byte [chunked],0
+  jne .fail
+  cmp byte [haslen],0
+  jne .fail
 .ok:
   call tcp_close
   xor eax,eax
@@ -1097,6 +1627,13 @@ http_do:
   pop r12
   pop rbx
   ret
+
+.send:                          ; rsi, rcx
+  mov al,[ugen]
+  and al,[uhttp]
+  jnz tcp_send
+  mov al,23
+  jmp tls_send
 
 wdec:                           ; rax in decimal to [wp]
   xor edx,edx
@@ -1228,12 +1765,22 @@ feed:                           ; rsi, rcx: undo framing, pass body bytes to the
   lea rdi,[n_te]
   call ieq
   jne .f2
+.ts:                            ; any number of spaces
+  lodsb
+  cmp al,' '
+  je .ts
+  cmp al,9
+  je .ts
+  dec rsi
+  lea rdi,[n_chk]
+  call ieq
+  jne .f2
   mov byte [chunked],1
 .f2:
   lea rsi,[head]
   lea rdi,[n_cl]
   call ieq
-  jne .hn
+  jne .f3
   mov byte [haslen],1
 .sp:
   lodsb
@@ -1242,6 +1789,25 @@ feed:                           ; rsi, rcx: undo framing, pass body bytes to the
   dec rsi
   call atoi
   mov [left],rax
+  jmp .hn
+.f3:
+  cmp byte [ugen],0             ; where a redirect leads
+  je .hn
+  lea rsi,[head]
+  lea rdi,[n_loc]
+  call ieq
+  jne .hn
+.ls:
+  lodsb
+  cmp al,' '
+  je .ls
+  dec rsi
+  lea rdi,[uloc]
+.lc:
+  lodsb                         ; head, and so this, is HEAD_SIZE at most
+  stosb
+  test al,al
+  jnz .lc
 .hn:
   pop rcx
   pop rsi
@@ -1265,8 +1831,10 @@ feed:                           ; rsi, rcx: undo framing, pass body bytes to the
 .interim:
   mov dword [rdata],0
   jmp .hn
-n_te: db 'transfer-encoding: chunked',0
+n_te: db 'transfer-encoding:',0
+n_chk: db 'chunked',0
 n_cl: db 'content-length:',0
+n_loc: db 'location:',0
 
 sink_resp:                      ; collect into RESP
   mov rdx,[respn]
@@ -1278,7 +1846,33 @@ sink_resp:                      ; collect into RESP
 .r: ret
 
 net_retry:                      ; a request failed. CF clear: it was the network, we waited, try again
-  cmp byte [ntrans],0           ; CF set: give up (said nothing; http_report explains)
+  call flush
+  mov byte [muted],1            ; why, for the log only
+  print `\n[the connection failed: `
+  mov rsi,[neterr]
+  test rsi,rsi
+  jz .nowhy
+  call puts
+.nowhy:
+  print `; damaged segments so far: `
+  mov eax,[tcpbad]
+  call putdec
+  print `]\n`
+  call flush
+  mov byte [muted],0
+%ifndef ARM
+  cmp byte [bcmon],0
+  je .th
+  call bcm_alive
+  jnc .nw
+  call bcm_again
+  jmp .nw
+.th:
+%endif
+  call wifi_recheck             ; Wi-Fi we joined ourselves: still on it? If not, join again
+.nw:
+  call log_sync                 ; CF set: give up (said nothing; http_report explains)
+  cmp byte [ntrans],0
   je .no
   cmp qword [ntries],4
   jae .no
@@ -1294,9 +1888,16 @@ net_retry:                      ; a request failed. CF clear: it was the network
   jnz .nap
   call busy_end
   pop rbx
+  cmp qword [ntries],2          ; still failing: set the network up again, as /net does
+  jne .ok
+  print `\n`
+  call net_init
+  mov dword [hostip],0
+.ok:
   clc
   ret
 .no:
+  mov eax,1                     ; still a network failure, for http_report
   stc
   ret
 

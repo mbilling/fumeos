@@ -42,6 +42,9 @@ test-arm: box     ## the same, for the ARM build in an ARM virtual machine
 	$(BOX) python3 -B test/crypto.py arm
 	$(BOX) sh -c 'ARCH=arm python3 test/run.py'
 
+check:            ## all of test and test-arm, in parts side by side; logs in build/test/. make check P="x86-core arm-wifi"
+	@sh tools/check.sh $(P)
+
 test-live: box    ## boot the real image against api.anthropic.com with a bogus key
 	$(BOX) python3 test/run.py live
 

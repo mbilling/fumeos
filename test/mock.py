@@ -1,7 +1,8 @@
 """A stand-in for the Messages API and, for other keys, OpenAI's Responses API: checks what fumeos
 sends, streams back scripted replies. Responses requests are recorded in the Messages shape, so the
 same checks in run.py read both."""
-import http.server, json, os, socket, ssl, threading, time
+import http.server, json, os, re, socket, ssl, threading, time
+SLOW = 4                                    # seconds a 'slow' answer keeps quiet, twice: the timer must count
 
 KEY = 'sk-ant-test-0123456789abcdefghijklmnopqrstuvwxyz'
 OKEY = 'sk-proj-test-0123456789abcdefghijklmnopqrstuvwxyz'
@@ -15,8 +16,31 @@ PROGRAMS = {
     'fault': ("B878563412 ; mov eax,0x12345678\n31C9 48F7F1 ; div by zero\nC3", None),
     'pagefault': ("48B80000000000FFFF7F ; non-canonical\n8B00 C3", None),
     'loop': (":l EB !l", 2),
+    # a firmware call that does not come back in time: Stall for 71 minutes
+    'tsc': ("0F31 C3 ; rdtsc; ret", None),
+    # the cores service: every other core adds 1 to a counter; returns service result << 8 | counter (QEMU: 4 cores)
+    'mpcount': ("534883ec20488d0d1a000000488d151700000041ff5238c1e0080b050a0000004883c4205bc3f0ff01c300000000", None),
+    # the cores service 20 times in a row (Apple's Wi-Fi died of that): -> runs << 8 | the counter, 60 each
+    'mploop': ("53 56 4883EC28 4C89D3 31F6 C744242014000000 :l 488D0D%proc 488D15%cnt FF5338 01C6 FF4C2420 75!l "
+               "89F0 C1E008 0B05%cnt 4883C428 5E 5B C3 :proc F0FF01 C3 :cnt 00000000", None),
+    # /test's programs, taken from src/join.inc, with short counts
+    **{f'wt{i}': (prog, None) for i, prog in enumerate(
+        [''.join(re.findall(r'"([^"]*)"', blk)).replace('BEB0040000', 'BE0A000000').replace('BED0070000', 'BE05000000').replace('BE60EA0000', 'BE0A000000')
+         for blk in re.findall(r'wt_p\d: (db .*?,0)\n', open('src/join.inc').read(), re.S)], 1)},
+    # firmware calls in a loop that never ends: Stall 50 ms, again and again
+    'stalls': ("4889D3 4883EC28 :l B950C30000 488B4360 FF90F8000000 EB !l", 2),
+    # code in memory the firmware typed as data, as Apple's boot services are: AllocatePool, put a ret there, call it
+    'poolcall': ("53 4883EC30 488B4260 B902000000 BA10000000 4C8D442428 FF5040 488B442428 C600C3 FFD0 B82A000000 4883C430 5B C3", None),
+    'fwhang': ("4883EC28 488B4260 B9FFFFFFFF FF90F8000000 4883C428 C3", 2),
     'badhex': ("90 90 zz C3", None),
+    # the same, in assembly; the example is the one in the model's own instructions
+    'example': (open('src/prompt.txt').read().split('Example: print a line, wait for a key, return it\n')[1].split('\n\n')[0], None),
+    'badasm': ("asm\n  mov eax,1\n  mov eax,rbx ; no\n  ret", None),
+    'badlabel': ("asm\n  call nowhere\n  ret", None),
+    'noasm': ("  mov eax,1\n  ret", None),
     'nolabel': ("E8 %nowhere C3", None),
+    # fumeos copies itself: AllocatePool, image(buffer, room), install(buffer, length) -> the length
+    'selfcopy': ("53415441554883ec304c89d3488b4260b902000000ba000040004c8d442420ff50404c8b6424204c89e1ba00004000ff53484989c54c89e14c89eaff53504885c0490f44c54883c430415d415c5bc3", None),
 }
 if os.environ.get('ARCH') == 'arm':                 # the same tests in AArch64 words, labels patched by word@label
     PROGRAMS = {
@@ -29,6 +53,7 @@ if os.environ.get('ARCH') == 'arm':                 # the same tests in AArch64 
         'badhex': ("D503201F zz D65F03C0", None),
         'nolabel': ("94000000@nowhere D65F03C0", None),
         'nofix': ("D503201F@x :x D65F03C0", None),
+        'selfcopy': ("A9BD7BFD A90153F3 F90013F5 AA0403F3 F9403029 F9402129 D2800040 D2A00801 9100A3E2 D63F0120 F94017F4 AA1403E0 D2A00801 F9402670 D63F0200 AA0003F5 AA1403E0 AA1503E1 F9402A70 D63F0200 F100001F DA9F02A0 F94013F5 A94153F3 A8C37BFD D65F03C0", None),
         'unal': ('"abc" D65F03C0', None),
         # the example in the model's own instructions, as written there
         'example': (open('src/prompt-arm.txt').read().split('Example: print a line, wait for a key, return it\n')[1].split('\n\n')[0], None),
@@ -47,6 +72,9 @@ def scenario(goal):
         ('exec', {'code': 'C3 <nosuch'}),
         ('part', {'name': 'pad', 'code': NOTEPAD}),
         ('app', {'code': '; "<sum" stays text in a comment <sum\n<pad'})]
+    if goal == 'assembly': return [
+        ('part', {'name': 'tab', 'code': '; squares\nasm\ntab: times 4 dq 1<<4\n.end:\ntab_say: db `<none\\n`,0\ntab_sum:\n  lea rsi,[tab]\n  xor eax,eax\n.l: add rax,[rsi]\n  add rsi,8\n  lea rcx,[tab.end]\n  cmp rsi,rcx\n  jb .l\n  jmp tab_done'}),
+        ('exec', {'code': 'asm\n  mov rdi,r8\n  lea rsi,[tab_say]\n  mov ecx,7\n  rep movsb\n  jmp tab_sum\ntab_done: ret\n<tab'})]
     if goal == 'progress': return [('exec', {'code': '\n'.join(f'90 ; line {i} says "hi"' for i in range(1, 41)) + '\nC3'}), ('exec', RAW)]
     if goal == 'reuse': return [('kept', {'name': 'letter', 'action': 'source'}), ('kept', {'name': 'letter', 'action': 'run'}),
                                 ('kept', {'name': '..', 'action': 'run'}), ('kept', {'name': 'gone', 'action': 'run'})]
@@ -54,6 +82,8 @@ def scenario(goal):
     if goal == 'die': return [('part', {'name': 'sum', 'code': ':sum 8D0411 C3'}), ('exec', {'code': ':l EB !l', 'seconds': 60}),
                               ('exec', {'code': 'B905000000 BA07000000 E8 %sum C3 <sum'})]
     if goal == 'spin': return [('app', {'code': ':l EB !l'})]
+    if goal.startswith('launch ') and goal[7:] in ASM: return [('app', {'code': ASM[goal[7:]]})]
+    if goal == 'oldapp': return [('app', {'code': 'asm\n  sub rsp,40\n  inc byte [n]\n  lea rcx,[t]\n  call [r10]\n  add rsp,40\n  ret\nn: db 0\nt: db "counted",10,0'})]
     if goal == 'crashapp': return [('app', {'code': '0F0B'})]
     # call print and key forever from inside services: Ctrl+Q must get out of there too
     if goal == 'stuck': return [('app', {'code': '4883EC28 4C89D3 :l 48C7C1FFFFFFFF FF5308 EB !l'})]
@@ -119,6 +149,10 @@ class H(http.server.BaseHTTPRequestHandler):
         self.fail(401, f'Incorrect API key provided: {a[7:]}. You can find your API key at https://platform.openai.com/account/api-keys.', 'invalid_api_key')
 
     def do_GET(self):
+        if self.path.startswith('/page'):               # what /curl and programs fetch: the key is none of its business
+            check(not self.headers.get('x-api-key') and not self.headers.get('Authorization') and 'anthropic-version' not in self.headers, f'API headers sent along: {self.headers}')
+            b = f'secure page for {self.headers["Host"]} {self.path}'.encode()
+            self.start(200, 'text/plain'); self.chunk(b); return self.chunk(b'')
         seen_keys.append(self.headers.get('Authorization') or self.headers.get('x-api-key'))
         if self.oai:
             if not self.authorized(): return
@@ -204,7 +238,7 @@ class H(http.server.BaseHTTPRequestHandler):
         self.sse([('text', 'echo: ' + t + ' ✓')], 'end_turn')
 
     def sse(self, blocks, stop, slow=False):
-        if slow: time.sleep(12)
+        if slow: time.sleep(SLOW)
         if self.oai: return self.osse(blocks, stop, slow)
         self.start(200, 'text/event-stream')
         def ev(d): self.chunk(f'event: {d["type"]}\ndata: {json.dumps(d)}\n\n'.encode())
@@ -219,7 +253,7 @@ class H(http.server.BaseHTTPRequestHandler):
         block({'type': 'thinking', 'thinking': '', 'signature': ''},
               [{'type': 'thinking_delta', 'thinking': 'h"m'}, {'type': 'thinking_delta', 'thinking': 'm\n'},
                {'type': 'signature_delta', 'signature': 'c2ln/+=='}])
-        if slow: time.sleep(12)
+        if slow: time.sleep(SLOW)
         for n, (k, v) in enumerate(blocks):
             if k == 'text':
                 block({'type': 'text', 'text': ''}, [{'type': 'text_delta', 'text': v[j:j+5]} for j in range(0, len(v), 5)])
@@ -259,7 +293,7 @@ class H(http.server.BaseHTTPRequestHandler):
               {'type': 'response.reasoning_summary_text.done', 'summary_index': 0, 'text': sm},
               {'type': 'response.reasoning_summary_part.done', 'summary_index': 0, 'part': part(sm)}],
              {'type': 'reasoning', 'id': f'rs_{r}', 'summary': [part(sm)], 'encrypted_content': 'c2ln/+=='})
-        if slow: time.sleep(12)
+        if slow: time.sleep(SLOW)
         for n, (k, v) in enumerate(blocks):
             if k == 'text':
                 if stop == 'refusal': kind, f, p = 'refusal', 'refusal', {'type': 'refusal', 'refusal': v}
@@ -317,6 +351,24 @@ def normalize(o):                                   # a Responses request, in th
     return {'model': o['model'], 'stream': o['stream'], 'messages': msgs, 'tools': o['tools'], 'system': o['instructions']}
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+
+class Plain(http.server.BaseHTTPRequestHandler):    # an ordinary web server, for /curl and programs
+    def log_message(self, *a): pass
+    def do_GET(self):
+        check(not self.headers.get('x-api-key') and not self.headers.get('Authorization') and KEY not in str(self.headers), f'key sent in the clear: {self.headers}')
+        to = {'/redir': 'https://mock.test:8443/page', '/rel': '/hello', '/round': '/round'}.get(self.path)
+        if to: self.send_response(302); self.send_header('Location', to); self.send_header('Content-Length', '0'); return self.end_headers()
+        if self.path == '/spaces':                      # as www.dr.dk writes it
+            self.wfile.write(b'HTTP/1.1 200 OK\r\nTransfer-Encoding:  chunked\r\n\r\n0004\r\nabcd\r\n3\r\nefg\r\n0\r\n\r\n'); return
+        b = {'/hello': b'hello from the plain server\n', '/big': b'0123456789abcdef' * 4096, '/bin': bytes(range(256)) * 8, '/nolen': b'until I hang up',
+             '/esc': b'a\x1b[2Jb'}.get(self.path)
+        if self.path == '/hello': time.sleep(.2)        # not while the request is still being sent: run.py's control needs that
+        self.send_response(200 if b else 404); b = b or b'nothing here'
+        if self.path != '/nolen': self.send_header('Content-Length', str(len(b)))
+        self.end_headers(); self.wfile.write(b)
+
+def serve_plain(port=8088):
+    s = http.server.ThreadingHTTPServer(('127.0.0.1', port), Plain); threading.Thread(target=s.serve_forever, daemon=True).start()
 
 def serve(port=8443):
     s = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)

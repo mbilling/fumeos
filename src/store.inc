@@ -1,20 +1,115 @@
 ; ---- files on the volume we booted from: \fumeos.key, \apps\NAME.hex, \docs\NAME ----
-fs_open:                        ; -> [fdir], rax status
-  bs HandleProtocol,[IMG],@g_loaded,@fsp
-  test rax,rax
-  jnz .r
-  mov rsi,[fsp]
-  bs HandleProtocol,[rsi+24],@g_fs,@fsp
+vol_open:                       ; -> [fdir], rax status
+  lea rdx,[g_fs]
+  call stick_proto
   test rax,rax
   jnz .r
   proto OpenVolume,[fsp],@fdir
 .r: ret
+
+; A stick that drops out for a moment comes back as a new device: the handle we were started from is dead for good.
+; So its partition is remembered (number, place, size, id), and looked for among all volumes when the handle fails.
+stick_proto:                    ; rdx = protocol -> [fsp], rax status. The stick's partition, wherever it is now
+  push rbx
+  mov rbx,rdx
+  cmp qword [volh],0
+  jne .known
+  bs HandleProtocol,[IMG],@g_loaded,@fsp
+  test rax,rax
+  jnz .r
+  mov rsi,[fsp]
+  mov rax,[rsi+24]
+  mov [volh],rax
+  mov rcx,rax
+  call stick_part
+  jc .known
+  lea rdi,[volhd]
+  mov ecx,HD_LEN
+  rep movsb
+.known:
+  bs HandleProtocol,[volh],rbx,@fsp
+  test rax,rax
+  jz .r
+  cmp byte [volhd],4
+  jne .r                        ; not a partition: no way to know it again
+  push rax
+  call stick_find
+  pop rax
+  jc .r
+  bs HandleProtocol,[volh],rbx,@fsp
+.r:
+  pop rbx
+  ret
+
+HD_LEN equ 42
+stick_part:                     ; rcx = handle -> rsi = the partition in its device path, HD_LEN bytes. CF: none
+  bs HandleProtocol,rcx,@g_devp,@volp
+  test rax,rax
+  jnz .no
+  mov rsi,[volp]
+.l:
+  movzx eax,word [rsi]
+  movzx ecx,word [rsi+2]
+  cmp al,0x7F                   ; its end
+  je .no
+  cmp ecx,4
+  jb .no
+  cmp eax,0x0104                ; a partition of a disk
+  jne .next
+  cmp ecx,HD_LEN
+  je .yes
+.next:
+  add rsi,rcx
+  jmp .l
+.yes:
+  clc
+  ret
+.no:
+  stc
+  ret
+
+stick_find:                     ; -> [volh]: the volume that is our partition. CF: it is not there
+  push rbx
+  push r12
+  bs LocateHandleBuffer,2,@g_fs,0,@voln,@volb
+  test rax,rax
+  jnz .none
+  xor ebx,ebx
+  xor r12d,r12d
+.l:
+  cmp rbx,[voln]
+  jae .done
+  mov rax,[volb]
+  mov rcx,[rax+rbx*8]
+  inc rbx
+  call stick_part
+  jc .l
+  lea rdi,[volhd]
+  mov ecx,HD_LEN
+  repe cmpsb
+  jne .l
+  mov rax,[volb]
+  mov r12,[rax+rbx*8-8]
+  mov [volh],r12
+.done:
+  bs FreePool,[volb]
+  test r12,r12
+  jz .none
+  clc
+  jmp .r
+.none:
+  stc
+.r:
+  pop r12
+  pop rbx
+  ret
 
 fopen:                          ; rsi = asciz path, rdx = mode, r8 = attributes -> [fh], CF on failure
   push rbx
   push r12
   mov rbx,rdx
   mov r12,r8
+  or qword [fstat],-1
   lea rdi,[wpath]
   xor eax,eax
 .w:
@@ -22,11 +117,12 @@ fopen:                          ; rsi = asciz path, rdx = mode, r8 = attributes 
   stosw
   test al,al
   jnz .w
-  call fs_open
+  call vol_open
   test rax,rax
   jnz .bad
   proto FileOpen,[fdir],@fh,@wpath,rbx,r12
   mov rbx,rax
+  mov [fstat],rax
   proto FileClose,[fdir]
   test rbx,rbx
   jnz .bad
@@ -65,6 +161,36 @@ fdelete:                        ; rsi = path. CF if it was not there.
   clc
 .r: ret
 
+%ifdef MARKS
+dlog:                           ; the conversation (system prompt, messages, tool results) to a file
+  push rax
+  push rcx
+  push rdx
+  push rsi
+  push rdi
+  push r8
+  push r9
+  push r10
+  push r11
+  lea rsi,[p_log]
+  mov rdi,[REQ]
+  mov rcx,[rend]
+  sub rcx,rdi
+  jbe .r
+  call fwrite
+.r:
+  pop r11
+  pop r10
+  pop r9
+  pop r8
+  pop rdi
+  pop rsi
+  pop rdx
+  pop rcx
+  pop rax
+  ret
+p_log: db '\fumeos.log',0
+%endif
 fwrite:                         ; rsi = path, rdi = data, rcx = length. Replaces. CF on failure.
   push rbx
   push r12
@@ -223,8 +349,10 @@ sfx_hex: db '.a64',0,0,0,0          ; apps are machine code: one suffix per mach
 sfx_hex: db '.hex',0,0,0,0
 %endif
 p_apps: db '\apps',0
+p_last: db '\fumeos.app',0        ; the last app the model started, written before it runs
 p_docs: db '\docs',0
 p_key:  db '\fumeos.key',0
+p_dns:  db '\fumeos.dns',0         ; the API host's last address, for when name lookups fail
 p_net:  db '\fumeos.net',0         ; address/prefix gateway, typed in when DHCP fails
 
 key_load:

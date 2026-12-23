@@ -180,9 +180,10 @@ tls_next:                       ; next record -> al type, rsi, rcx. CF on error 
   cmp ebx,16640
   ja .proto
   lea rcx,[rbx+5]
-  mov [rxrec],rcx
   call rx_need
-  jc .r
+  jc .r                         ; nothing taken: this can be called again
+  lea rcx,[rbx+5]
+  mov [rxrec],rcx
   mov al,[rxb]
   lea rsi,[rxb+5]
   mov rcx,rbx
@@ -229,10 +230,10 @@ tls_next:                       ; next record -> al type, rsi, rcx. CF on error 
 .mac:
   pop rcx
   pop rbx
-  nfail 'a TLS record failed authentication'
+  nsoft 'a TLS record failed authentication'
 .proto:
   pop rbx
-  nfail 'unexpected TLS data'
+  nsoft 'unexpected TLS data'
 .alert:
   pop rbx
   cmp rcx,2
@@ -240,7 +241,7 @@ tls_next:                       ; next record -> al type, rsi, rcx. CF on error 
   cmp byte [rsi+1],0
   je tcp_lost                   ; close_notify before the response was complete
 .al1:
-  nfail 'the server sent a TLS alert'
+  nsoft 'the server sent a TLS alert'
 
 hs_next:                        ; next handshake message -> al type, rsi body, rcx length
   mov rdx,[tn]                  ; it stays in tb; [tp] moves past it
@@ -297,6 +298,10 @@ tls_open:                       ; connect to [hostip] and authenticate it. CF on
   push rbx
   mov eax,[hostip]
   mov ecx,PORT
+  cmp byte [ugen],0
+  je .std
+  mov ecx,[uport]
+.std:
   call tcp_open
   jc .ret
   xor eax,eax
@@ -624,6 +629,7 @@ eq32:                           ; ZF if 32 bytes at rsi and rdi match; no early 
 
 ; ---- certificates ----
 ; Accepted chain: leaf (names the host) <- one intermediate <- a pinned P-384 root key.
+; For /curl and programs, up to four intermediates, and the roots in web-roots.bin as well.
 chain:                          ; rsi,rcx = Certificate message body. CF with reason on rejection.
   push rbx
   push r12
@@ -700,11 +706,18 @@ chain:                          ; rsi,rcx = Certificate message body. CF with re
   lea rdi,[inter]
   call .one
   jc .out
+  mov [cnext],rsi
+  mov dword [cdepth],0
+  lea rdi,[inter]
+  xor ecx,ecx
+  call cacheck                  ; whoever signs has to be an authority, or any site could vouch for another
+  jc .untrusted
   lea rsi,[leaf]
   mov rdi,[inter+C_PUB]
   mov eax,[inter+C_CURVE]
   call certsig
   jc .untrusted
+.up:
   lea rbx,[roots]               ; roots sign nothing but CAs, so the intermediate is one
 .root:
   lea rsi,[inter]
@@ -714,8 +727,38 @@ chain:                          ; rsi,rcx = Certificate message body. CF with re
   jnc .out
   add rbx,96
   lea rax,[roots_end]
+  cmp byte [ugen],0
+  je .pinned
+  lea rax,[wroots_end]
+.pinned:
   cmp rbx,rax
   jb .root
+  cmp byte [ugen],0
+  je .untrusted
+  cmp dword [cdepth],3
+  jae .untrusted
+  mov rsi,[cnext]               ; not from a root itself: the next certificate has to have signed it
+  cmp rsi,r12
+  jae .untrusted
+  lea rdi,[upper]
+  call .one
+  jc .out
+  mov [cnext],rsi
+  inc dword [cdepth]
+  lea rdi,[upper]
+  mov ecx,[cdepth]
+  call cacheck
+  jc .untrusted
+  lea rsi,[inter]
+  mov rdi,[upper+C_PUB]
+  mov eax,[upper+C_CURVE]
+  call certsig
+  jc .untrusted
+  lea rsi,[upper]
+  lea rdi,[inter]
+  mov ecx,9
+  rep movsq
+  jmp .up
 .untrusted:
   pop r12
   pop rbx
@@ -804,7 +847,7 @@ x509:                           ; rsi .. r10 -> struct at rdi. CF with reason on
   mov rsi,r12
   needx 0x30                    ; signatureAlgorithm
   call .alg
-  jc .bad2
+  jc .alg_bad2
   mov [rbx+C_HASH],rax
   mov rsi,r12
   needx 0x03                    ; signature
@@ -961,6 +1004,9 @@ x509:                           ; rsi .. r10 -> struct at rdi. CF with reason on
   pop rsi
   call .why
   db 'a server certificate has expired: is this machine',39,'s clock right?',0
+.alg_bad2:
+  pop r10
+  pop rsi
 .alg_bad:
   call .why
   db 'the server certificate uses an unsupported algorithm',0
@@ -998,6 +1044,86 @@ certsig:                        ; rsi = child struct, rdi = signer's x|y, eax = 
   mov rdi,r12
   mov eax,r13d
   call ecdsa
+  pop r13
+  pop r12
+  pop rbx
+  ret
+
+cacheck:                        ; rdi = struct, ecx = intermediates below it: CF unless it may sign them
+  push rbx
+  push r12
+  push r13
+  mov r13d,ecx
+  xor r12d,r12d
+  mov rsi,[rdi+C_EXT]
+  mov r10,rsi
+  add r10,[rdi+C_EXTN]
+.ext:
+  cmp rsi,r10
+  jae .end
+  call der
+  jc .no
+  lea rbx,[rsi+rcx]
+  cmp rcx,5
+  jb .next
+  cmp dword [rsi],0x1D550306
+  jne .next
+  cmp byte [rsi+4],30           ; limited to certain names, which we do not check
+  je .no
+  cmp byte [rsi+4],19           ; basicConstraints: [critical], { CA, [path length] }
+  jne .next
+  push r10
+  mov r10,rbx
+  add rsi,5
+  call der
+  jc .nob
+  cmp al,1
+  jne .oct
+  add rsi,rcx
+  call der
+  jc .nob
+.oct:
+  cmp al,4
+  jne .nob
+  call der
+  jc .nob
+  cmp al,0x30
+  jne .nob
+  lea r10,[rsi+rcx]
+  cmp rsi,r10
+  jae .nob
+  call der
+  jc .nob
+  cmp al,1
+  jne .nob
+  cmp rcx,1
+  jne .nob
+  cmp byte [rsi],0
+  je .nob
+  inc r12d
+  inc rsi
+  cmp rsi,r10
+  jae .okb
+  call der
+  jc .nob
+  cmp al,2
+  jne .nob
+  cmp rcx,1
+  jne .nob
+  movzx eax,byte [rsi]
+  cmp eax,r13d
+  jb .nob
+.okb:
+  pop r10
+.next:
+  mov rsi,rbx
+  jmp .ext
+.nob:
+  pop r10
+.no:
+  xor r12d,r12d
+.end:
+  cmp r12d,1                    ; CF if none said so
   pop r13
   pop r12
   pop rbx
@@ -1048,8 +1174,38 @@ hostmatch:                      ; CF unless the leaf's subjectAltName lists [hos
   cmp al,0x82                   ; dNSName
   jne .gnext
   cmp rcx,[hostn]
+  jne .wild
+  mov rdi,[host]
+  push rsi
+  push rcx
+  repe cmpsb
+  pop rcx
+  pop rsi
+  je .yes
+.wild:                          ; *.example.com, for hosts other than the API: one label in place of the star
+  cmp byte [ugen],0
+  je .gnext
+  cmp rcx,3
+  jb .gnext
+  cmp word [rsi],'*.'
   jne .gnext
   mov rdi,[host]
+  mov rdx,[hostn]
+.lab:
+  test rdx,rdx
+  jz .gnext
+  cmp byte [rdi],'.'
+  je .dot
+  inc rdi
+  dec rdx
+  jmp .lab
+.dot:
+  cmp rdi,[host]
+  je .gnext
+  inc rsi
+  dec rcx
+  cmp rcx,rdx
+  jne .gnext
   repe cmpsb
   je .yes
 .gnext:
@@ -1100,4 +1256,6 @@ roots:
 %else
   incbin "../certs/roots.bin"
 %endif
-roots_end:
+roots_end:                      ; right behind them: more, for hosts other than the API
+  incbin "../certs/web-roots.bin"
+wroots_end:

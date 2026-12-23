@@ -40,7 +40,7 @@ f_xinit_arm:                    // once: find the CPU protocol, make the timer e
   ldp x29, x30, [sp], #16
   ret
 
-f_xrun:
+f_xrun_arm:                      // xrun is in fscmd.inc
   gaddr x0, f_outbuf            // a clean output buffer
   mov x1, #65536
 1: str xzr, [x0], #8

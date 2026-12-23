@@ -117,16 +117,21 @@
 %define GetMemoryMap 56
 %define AllocatePool 64
 %define FreePool 72
+%define LoadImage 200
+%define StartImage 208
 %define CreateEvent 80
 %define SetTimer 88
 %define WaitForEvent 96
 %define CheckEvent 120
+%define CloseEvent 112
+%define ProtocolsPerHandle 304
 %define HandleProtocol 152
 %define RaiseTPL 24
 %define RestoreTPL 32
 %define Stall 248
 %define SetWatchdogTimer 256
 %define ConnectController 264
+%define DisconnectController 272
 %define LocateHandleBuffer 312
 %define LocateProtocol 320
 ; Runtime services
@@ -149,6 +154,7 @@ D_COUNT equ 12
 %define DhMode 0                 ; DHCP4: GetModeData, Configure, Start
 %define DhConfigure 8
 %define DhStart 16
+%define DhStop 40
 %define Ip4OldStart 0
 %define Ip4OldStop 8
 %define Ip4OldGet 16            ; Ip4Config (old): Start, Stop, GetData
@@ -165,6 +171,11 @@ D_COUNT equ 12
 %define FileDelete 24
 %define FileRead 32
 %define FileWrite 40
+%define FileGetPos 48
+%define FileSetPos 56
+%define FileGetInfo 64
+%define FileFlush 80
+%define BioFlush 40
 
 %define ERR 0x8000000000000000
 %define H200 200
@@ -179,7 +190,13 @@ RESP_SIZE equ 4<<20
 LINE_SIZE equ 4<<20
 XBUF_SIZE equ 4<<20
 PBUF_SIZE equ 8<<20
-BIG_SIZE  equ REQ_SIZE+ABUF_SIZE+CBUF_SIZE+RESP_SIZE+LINE_SIZE+XBUF_SIZE+PBUF_SIZE+PTP_SIZE+GUARD+PSTK_SIZE+GUARD+IST_SIZE+IRQ_SIZE
+BIG_SIZE  equ REQ_SIZE+ABUF_SIZE+CBUF_SIZE+RESP_SIZE+LINE_SIZE+XBUF_SIZE+PBUF_SIZE+ASM_SIZE+FS_SIZE+PTP_SIZE+GUARD+PSTK_SIZE+GUARD+IST_SIZE+IRQ_SIZE
+%ifdef ARM
+ASM_SIZE  equ 0
+%else
+ASM_SIZE  equ 2<<20             ; the assembler's labels (AS_MEM)
+%endif
+FS_SIZE   equ 902*4096          ; what fumefs has read (fscmd.inc checks that it is enough)
 PTP_SIZE  equ 2<<20             ; page tables
 GUARD     equ 65536             ; out of reach, to catch a stack that grows too far
 PSTK_SIZE equ 256<<10           ; a program's stack
@@ -187,7 +204,34 @@ IST_SIZE  equ 32<<10
 IRQ_SIZE  equ 64<<10
 MM_SIZE   equ 65536
 TSS_SIZE  equ 104+8192+1
-SVC_COUNT equ 7
+%ifdef ARM                      ; no protection there to check for (src/limit.inc)
+%macro ckr 2
+  clc
+%endmacro
+%macro ckw 2
+  clc
+%endmacro
+%macro ckz 1
+  clc
+%endmacro
+%else                           ; src/limit.inc
+%macro ckr 2                    ; address, length: CF unless the program may read it all. Preserves all
+  push %2
+  push %1
+  call ur_ok
+%endmacro
+%macro ckw 2                    ; the same, for writing
+  push %2
+  push %1
+  call uw_ok
+%endmacro
+%macro ckz 1                    ; CF unless there is a zero-terminated string there
+  push %1
+  call uz_ok
+%endmacro
+%endif
+SVC_COUNT equ 20
+RXWAIT    equ 300000           ; ms: the model may think for a while; the API sends pings
 PRT_HEAD  equ 24+MAXPART*PT_SIZE
 ; a named part
 PT_NLEN equ 0
@@ -216,3 +260,63 @@ MAXLAB    equ 2048
 %define C_PUB 48
 %define C_EXT 56
 %define C_EXTN 64
+
+%ifndef DEVWD
+  %define DEVWD 240             ; seconds a version on trial has to reach the model, in dev mode
+%endif
+DEVLOST equ 4                   ; asks in a row without an answer, after a line it sent, before starting again
+%ifndef LINEWD
+  %define LINEWD 300            ; seconds a line from the dev link's computer may take
+%endif
+DEVCMD_MAX equ 200             ; the longest line the dev link's computer may type
+%ifndef DEVPOLL
+  %define DEVPOLL 15            ; seconds between asks while the prompt waits
+%endif
+
+; src/setup.inc
+%macro pushall 0
+  push rax
+  push rcx
+  push rdx
+  push rbx
+  push rbp
+  push rsi
+  push rdi
+  push r8
+  push r9
+  push r10
+  push r11
+  push r12
+  push r13
+  push r14
+  push r15
+%endmacro
+%macro popall 0
+  pop r15
+  pop r14
+  pop r13
+  pop r12
+  pop r11
+  pop r10
+  pop r9
+  pop r8
+  pop rdi
+  pop rsi
+  pop rbp
+  pop rbx
+  pop rdx
+  pop rcx
+  pop rax
+%endmacro
+%macro uiset 2+                 ; a variable = a string
+  call %%o
+  db %2,0
+%%o:
+  pop qword [%1]
+%endmacro
+%macro uisay 2                  ; two strings
+  uiset uititle,%1
+  uiset uimsg,%2
+  call ui_say
+%endmacro
+

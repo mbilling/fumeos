@@ -2,3 +2,4 @@ build/
 *.key
 __pycache__/
 .claude/
+/area

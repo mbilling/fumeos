@@ -40,6 +40,25 @@ flush:                          ; preserves all
   lea rcx,[ob]
   mov word [rcx+rax*2],0
   mov qword [obn],0
+  cmp byte [muted],0            ; for the log only
+  jne .lgs
+  cmp qword [gt_on],0           ; our own console logs everything that reaches it
+  jne .out
+.lgs:
+  push rsi
+  mov rsi,rcx
+.lg:
+  movzx eax,word [rsi]
+  test eax,eax
+  jz .lge
+  call log_c
+  add rsi,2
+  jmp .lg
+.lge:
+  pop rsi
+  cmp byte [muted],0
+  jne .e
+.out:
   proto OutputString,[CONOUT],@ob
 .e:
   pop r11
@@ -109,6 +128,9 @@ putdec:                         ; eax
 
 ; rdi=buffer rcx=max bytes edx=1 to mask -> rax=length, zero-terminated UTF-8
 readline:
+%ifndef ARM
+  call ui_leave                 ; a question without a panel: the terminal
+%endif
   push rbx
   push r12
   push r13
@@ -119,8 +141,44 @@ readline:
   mov r14d,edx
 .wait:
   call flush                    ; echo only once the input queue is empty, so pastes survive
+  cmp byte [rlpoll],0
+  je .key
+  cmp r12,rbx                   ; the dev link's computer sent a line: typed, as if here
+  jne .nd
+  cmp byte [devcmdn],0
+  jne .dline
+.nd:
+  cmp qword [devev],0
+  je near .key                  ; so near the limit of the short form that our assembler and NASM differ
+  mov rax,[CONIN]               ; the prompt: a key, or time to ask the dev link's computer
+  mov rax,[rax+16]
+  mov [devevs],rax
+  mov rax,[devev]
+  mov [devevs+8],rax
+%ifndef ARM
+  lea rsi,[devevs]
+  mov ecx,2
+  call snd_wait                 ; while sound is up the T2 must hear from us
+  jnc .waited
+%endif
+  bs WaitForEvent,2,@devevs,@evidx
+.waited:
+  cmp qword [evidx],1
+  jne .more
+  cmp r12,rbx                   ; not while a line is being typed
+  jne .wait
+  call dev_poll
+  jmp .wait
+.key:
   mov rax,[CONIN]
   lea rsi,[rax+16]
+%ifndef ARM
+  mov ecx,1
+  call snd_wait
+  jnc .more
+  mov rax,[CONIN]
+  lea rsi,[rax+16]
+%endif
   bs WaitForEvent,1,rsi,@evidx
 .more:
   proto ReadKeyStroke,[CONIN],@keystroke
@@ -165,6 +223,23 @@ readline:
   mov eax,8
   call outc
   jmp .more
+  jmp .done
+.dline:
+  mov byte [devcmdn],0
+  mov byte [fromdev],1
+  lea rsi,[devcmd]
+.dl:
+  lodsb
+  test al,al
+  jz .dle
+  cmp r12,r13
+  jae .dle
+  mov [r12],al
+  inc r12
+  movzx eax,al
+  call outc
+  jmp .dl
+.dle:
 .done:
   mov eax,10
   call outc
@@ -226,6 +301,7 @@ busy_end:                       ; preserves all
 .r: ret
 
 tick:                           ; call often while waiting; draws at most once a second. Preserves rsi.
+  call snd_poll                 ; while sound is up the T2 must hear from us, also when the model takes its time
   cmp byte [busy],0
   je busy_end.r
   rdtsc

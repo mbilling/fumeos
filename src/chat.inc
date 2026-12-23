@@ -172,11 +172,51 @@ choose_model:                   ; eax: 0 chosen, 1 key rejected, 2 other failure
   xor ebx,ebx
 .ask:
   test ebx,ebx
-  jnz .ask1
+  jnz .auto
   print `no models available to this key\n`
   mov eax,2
   jmp .ret
+.auto:
+  mov byte [mauto],0
+  cmp byte [booted],0           ; at start: the model chosen last time, if it is still offered
+  jne .ask1                     ; (/model always asks)
+  lea rsi,[p_model]
+  lea rdi,[mlast]
+  mov ecx,127
+  call fread
+  jc .ask1
+  lea rdi,[mlast]
+  mov byte [rdi+rax],0
+  xor r12d,r12d
+.find:
+  cmp r12d,ebx
+  jae .ask1
+  lea rax,[mlist]
+  mov rsi,[rax+r12*8]
+  key 'id'
+  jc .fn
+  lea rdi,[mlast]
+  call jeq
+  je .found
+.fn:
+  inc r12d
+  jmp .find
+.found:
+  mov byte [mauto],1
+  mov eax,r12d
+  jmp .pick
 .ask1:
+  cmp byte [ontrial],0          ; the model answered: a version on trial has shown it works,
+  je .ask2                      ; so no watchdog while the person chooses
+  bs SetWatchdogTimer,0,0,0,0
+.ask2:
+%ifndef ARM
+  cmp byte [uion],0
+  je .ask3
+  call ui_model
+  jnc .pick
+.ask3:
+%endif
   print `model number: `
   lea rdi,[inbuf]
   mov ecx,16
@@ -187,6 +227,7 @@ choose_model:                   ; eax: 0 chosen, 1 key rejected, 2 other failure
   dec rax
   cmp rax,rbx
   jae .ask1
+.pick:
   lea rcx,[mlist]
   mov r12,[rcx+rax*8]
   mov qword [adapt],0           ; only models that say so get a thinking setting
@@ -222,6 +263,22 @@ choose_model:                   ; eax: 0 chosen, 1 key rejected, 2 other failure
   print `using `
   lea rsi,[model]
   call puts
+  cmp byte [mauto],0
+  je .save
+  print ` (as last time; /model to choose another)`
+  jmp .said
+.save:
+  lea rdi,[model]               ; for next time
+  xor ecx,ecx
+.ln:
+  cmp byte [rdi+rcx],0
+  je .lnd
+  inc ecx
+  jmp .ln
+.lnd:
+  lea rsi,[p_model]
+  call fwrite
+.said:
   mov eax,10
   call outc
   call flush
@@ -230,6 +287,8 @@ choose_model:                   ; eax: 0 chosen, 1 key rejected, 2 other failure
   pop r12
   pop rbx
   ret
+
+p_model: db '\fumeos.mdl',0
 
 mwant:                          ; rsi = a model's id: CF if it is not worth offering. Preserves rsi.
   cmp qword [oai],0             ; Anthropic lists only chat models
@@ -394,6 +453,15 @@ ask:
   je .post
   lea rsi,[url_resp]
 .post:
+%ifdef MARKS
+  push rcx
+  push rdi
+  push rsi
+  call dlog                     ; diagnostic build: the conversation so far, to \fumeos.log
+  pop rsi
+  pop rdi
+  pop rcx
+%endif
   lea rdx,[sink_sse]
   call http_do
   push rax
@@ -783,7 +851,11 @@ event:                          ; rsi = one event's JSON
   cmp qword [srv],0
   jne .s_mark
   mov qword [ocalls],1          ; a client tool call: it needs a result
+%ifdef ARM
   print `\n[writing machine code]\n`
+%else
+  print `\n[writing assembly]\n`
+%endif
   xor eax,eax
   lea rdi,[pgstr]
   mov ecx,6
@@ -1048,7 +1120,11 @@ oevent:                         ; rsi = one event's JSON; returns through event'
 .a_call:
   mov qword [kind],3
   mov qword [phase],2
+%ifdef ARM
   print `\n[writing machine code]\n`
+%else
+  print `\n[writing assembly]\n`
+%endif
   xor eax,eax
   lea rdi,[pgstr]
   mov ecx,6

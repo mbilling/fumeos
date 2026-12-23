@@ -78,6 +78,7 @@ start:
   pop rsi
   pop rbx
   ret
+section .data
 name: db 'letter.txt',0
 title: db 'LETTER   Ctrl+S save   Ctrl+X quit',10,10,0
 saved: db ' [saved]',0
