@@ -39,6 +39,9 @@ PROGRAMS = {
     'badlabel': ("asm\n  call nowhere\n  ret", None),
     'noasm': ("  mov eax,1\n  ret", None),
     'nolabel': ("E8 %nowhere C3", None),
+    # the sound service where there is no sound: a question, samples, and samples that are not the program's -> how many said -1
+    'nosound': ("asm\n  push rbx\n  push rsi\n  sub rsp,40\n  mov rbx,r10\n  xor esi,esi\n  xor ecx,ecx\n  xor edx,edx\n  call .one\n  lea rcx,[pcm]\n  mov edx,256\n  call .one\n"
+                "  mov ecx,4096\n  mov edx,256\n  call .one\n  mov eax,esi\n  add rsp,40\n  pop rsi\n  pop rbx\n  ret\n.one:\n  sub rsp,40\n  call [rbx+0xA0]\n  add rsp,40\n  cmp rax,-1\n  jne .r\n  inc esi\n.r: ret\nsection .data\npcm: times 512 dw 7", None),
     # fumeos copies itself: AllocatePool, image(buffer, room), install(buffer, length) -> the length
     'selfcopy': ("53415441554883ec304c89d3488b4260b902000000ba000040004c8d442420ff50404c8b6424204c89e1ba00004000ff53484989c54c89e14c89eaff53504885c0490f44c54883c430415d415c5bc3", None),
 }

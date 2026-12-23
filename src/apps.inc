@@ -805,6 +805,7 @@ svc_init:
   svc sv_close
   svc sv_get
   svc sv_neterr
+  svc sv_sound
   ; Ctrl+Q, as USB keyboards and as serial terminals report it
   mov rax,[ST]
   mov rsi,[rax+40]

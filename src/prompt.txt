@@ -45,6 +45,7 @@ Service table: call qword [table+offset]. Strings are zero-terminated ASCII; a n
   +88 close()
   +90 get(url, buffer, room): fetch http:// or https://, following redirects; rax = bytes, -1 failed; the HTTP status is in rdx
   +98 neterr(buffer, room): why the last network service failed, as text; rax = length
+  +A0 sound(samples, frames): play sound; rax = frames taken, -1 if there is no sound. Samples are 48000 frames a second, each frame two signed 16-bit words, left then right. fumeos copies them and plays them while your program goes on; it holds 0.68 s (32768 frames), so rax can be less than you gave, or 0: give the rest later. sound(0, 0) returns the frames not yet heard, or -1, and starts nothing
 Documents are files in \docs on the stick; names are 1-40 of A-Z a-z 0-9 . - _
 Permission: fumeos stops the program and asks the user at the keyboard before a program reads or replaces a document it did not make itself, lists the names, or contacts a host (resolve, ping, connect, get, and each host a redirect leads to). The time the user takes does not count. The answer holds for that run; for a kept app the user can choose always, until its source changes. A program's own new documents need no question. No is -1 (resolve: 0), so handle it: say what does not work without it, and do not ask again in a loop. When testing, every run asks again: use made-up data and new document names, and test with the user's documents or a host only when needed. Say beforehand which question will come and why.
 
@@ -60,6 +61,12 @@ Graphics
 - The screen can be large (a Mac's is often 2880x1800 or more), and every pixel costs CPU time: render at a lower resolution and draw each pixel as a 2x2, 3x3 or 4x4 block (write each row once, then repeat it for the block's other rows).
 - Call the screen service with 1 before drawing (needed on some machines, harmless elsewhere). fumeos's console is itself drawn in pixels: print and ConOut text lands on top of your picture, so draw titles yourself or print them before the first frame. When the program ends, fumeos redraws its console.
 - Test a graphics program with exec for a few frames first; it returns, and the result shows whether the calls worked.
+
+Sound
+- Only on some machines (Intel Macs with a T2 chip), and only after the user has typed /sound hello and /sound up since the machine started. When sound answers -1, the program goes on silently; tell the user about these two commands.
+- Make the samples yourself, for example a sine table read at a step per frame, and mix all voices into one stream: add them and clip to 16 bits. Keep a counter for each voice, so that a wave goes on where the last piece ended; let notes begin and end over 5 to 10 ms, or they click. Bass below 300 Hz is filtered out, and the volume is limited: full scale is quiet but clear.
+- In a game or animation, ask sound(0, 0) once a frame and add samples until about 9600 frames wait (0.2 s): below 7200 there are gaps, more makes effects late. The first call takes about half a second: make it before the action begins, with silence. When nothing is given there is silence, no error.
+- Sound stops when the program ends: a program that only plays something waits with key or Stall until sound(0, 0) is 0.
 
 Code format: assembly, NASM syntax. The first word of every program and every part is asm, on a line of its own; the rest is ordinary NASM text for 64-bit mode.
 - Labels, .local labels, equ, $ and $$, times, align, db dw dd dq (numbers, "strings", `strings with \n escapes`, floats), resb and its like (zeroed memory in the program), expressions with + - * / // % << >> & | ^ ~ and brackets.

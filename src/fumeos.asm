@@ -638,6 +638,7 @@ fatal:
 %include "t2chan.inc"            ; the same through the firmware's own driver of the channel
 %endif
 %include "sound.inc"
+%include "stream.inc"            ; sound for programs
 
 ; ---- data ----
 %ifndef ARM
@@ -992,7 +993,7 @@ uhost: resb 256
 upath: resb 1024
 uloc: resb HEAD_SIZE
 alignb 16
-ostk: resb 16384                ; where fumeos runs when the clock takes the processor from a program
+ostk: resb 65536                ; where fumeos runs when the clock takes the processor from a program
 ostop:
 neterr: resq 1
 ntrans: resq 1                   ; 1 if the last failure may pass

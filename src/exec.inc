@@ -1326,6 +1326,7 @@ xabort:                         ; every way out of a program leads here
   sti
   bs SetWatchdogTimer,0,0,0,0
 %ifndef ARM
+  call stm_done
   call lim_end
   cmp byte [gt_on],0            ; our own console: draw it again over whatever the program left
   je .ccx

@@ -260,7 +260,7 @@ Packed, so later fields are not aligned.
 - Linux drops commands and notifications shorter than 29 bytes; so all known ones are at least that long (I). It logs one shorter than the header
   and goes on (S). fumeos ends the session on less than 21 bytes (SE_BAD), but answers every message 4 of 21 or more and uses it from 45 on (D).
 - Each command waits 500 ms for its response; no second try. A late response is recognised by its tag and dropped.
-- What the status values mean is U. fumeos prints one that is not 0 and treats it as failure for START_IO, SET_REMOTE_ACCESS and
+- What the status values mean is U. fumeos prints one that is not 0 and treats it as failure for START_IO, SET_REMOTE_ACCESS (but see 20) and
   SET_INPUT_STREAM_ADDRESS_RANGES (D), and STOP_IO (11.4). Other responses are used as they are: what is in them is checked anyway (D).
 
 ### 5.2 Messages (S)
@@ -1370,12 +1370,60 @@ What the 6 means is U. The Linux drivers never look at it (S), so they may get i
 
 What differs from Linux at this point: no time was ever told; function 3 is no bus master; no input stream is registered; no 0 was sent before the 2; the queues are the firmware's.
 
-**Next, in this order. Not built yet, and only the search in our own code was finished; the Linux drivers and other public sources are still to be read for this.**
+**Other drivers, read on 23 December 2026.** S: eight Linux drivers of one family (MCMrARM, t2linux, kekrby, deqrocks twice, AdityaGarg8, pierolenzo, kaiT2en) and one for illumos send the same 29 bytes with value 2 after the device list and the input streams, and none of them looks at the status in the answer: only a missing or wrong answer counts. The illumos one prints it, but no log of it was found. R: that one plays through the speakers of a MacBookPro16,1. U: whether the T2 answers them with 6 too, and what 6 means. No log of this answer was found anywhere.
+A driver that asked for access without input streams is not known either (I: a possible reason, and the most expensive to try).
+R (illumos): on a MacBookPro16,1 the T2 fell over at a START_IO of the microphone alone, shortly after a STOP_IO. So there is half a second between the two here.
 
-1. Print more: the bytes of message 32 and of its answer, the milliseconds, the status of access off and STOP_IO also when it is 0, the table's flags, and the mark.
-2. In one session: 2, print; 0, print; a second of polling; 2, print. If the second 2 is accepted, it was the order. If a 0 is refused or not answered: the end, DEAD, as now.
-3. If it stays 6: for the value 2 in `snd_up` only, say it and go on, as Linux does. [t2acc] stays 1, so that every end still sends 0. Nothing is relaxed for 0, STOP_IO, START_IO or message 18, and there is no recording. First START_IO with a silent ring until message 4 comes, 500 ms at most; a tone only after that.
-4. Only if that fails: function 3 as bus master during message 32 alone, after a look at input streams 0 to 4 of every entry (`sd_stale` looks at stream 0 only). Registering an input is the last resort.
-5. Not: telling the T2 the time. In the shared way those registers belong to the firmware's session (17.7).
+**What fumeos does now (D)**, in `snd_accon` and `snd_play`:
 
-The simulator needs: 2 refused once; always; refused and then 0 refused or silent; START_IO refused after that. The case for a refusal in `test/sound.py` expects today's behaviour.
+1. A status for value 2 in `snd_up` is shown with the time it took, the bytes sent, the whole answer and the table's flags. The status of access off is always shown.
+2. Then in the same session: 0, which must be answered with status 0, or the session ends as before; a second of polling; 2 again. If that is accepted, it was the order.
+3. If it is refused again: [t2deny] keeps the status, and the session stays up. [t2acc] is 1, so every end still sends 0. Before the first sound comes one run with a silent ring: START_IO, the first message 4 (500 ms at most), STOP_IO, half a second. Only if all of that was answered well does the sound follow. A START_IO that is refused: SE_STATUS, no sound.
+4. `/sound rec` is refused then (SE_STATUS) before anything is sent: no address of this Mac goes to a T2 that said no.
+5. In the shared way, before going on after the second refusal: if input streams 0 to 4 of every entry are empty (`sd_empty`), 0, function 3 as bus master, 2 a third time. Accepted: it stays bus master for the session ([t2bmup]). Refused: it is switched off again.
+6. If the silent run gives no clock (SE_NOTS), the sound is played blind: START_IO, at most 12000 frames written from ring frame 2880, STOP_IO after 340 ms, before the ring comes round.
+
+**On the Mac, 23 December 2026, 11:01 (c92ce66e098b) and 11:14 (a0620a0868fe).**
+
+- M: 2 is refused with status 6 every time, about 30 ms after it was sent; 0 is accepted each time. Neither a 0 before it, nor a pause, nor function 3 as bus master changes that. The table's flags are 0.
+- M: START_IO of the speaker is accepted all the same, with status 0, and two messages 4 came within 500 ms. The last had host time 0, restarted 0 and sample time 33280.0, exactly two turns of the ring.
+- M: the blind tones of `/sound test` were **heard**, 2 kHz, first left, then right. The first sound from fumeos's own driver on this T2. Function 3 was no bus master.
+- M: `/sound off` was answered with status 0, and the queues closed in 2 ms each.
+- I: status 6 does not stop the speaker. The host time is 0 because nobody told the T2 the time. Whether that is also why it never says restarted, and why it answers 6, is U.
+
+**So since build 6486a7c75ea5 (D)**, in `snd_stamp`: in the shared way a first message 4 with restarted 0 is held. If the next one is a turn of the ring later, in frames exactly and in time within 40 ms, that is the clock, by our time of receipt. A message with restarted 1 is taken at once, as before. START_IO then has 1 s instead of 500 ms. A recording would lose its first turn (347 ms). `/sound test` prints when the first messages came and their frames.
+
+**On the Mac, 11:22, build 6486a7c75ea5.** M: messages 4 came 39, 371 and 717 ms after START_IO, for frames 16640, 33280 and 49920. Both tones followed that clock and were heard clean, without clicks or gaps.
+
+`/sound tune` (D): 8 s of music through the same path, more than 20 turns of the ring, to hear whether the clock holds. M, 11:56, build 1532fb5ad37b: played to the end, 8000 ms, no error; messages 4 at 39, 371, 718 and 1065 ms; the longest time between two looks was 22.9 ms.
+
+Nothing is relaxed for 0, STOP_IO, START_IO or message 18.
+
+**If the T2 refuses START_IO as well**: function 3 as bus master during message 32 alone, after a look at input streams 0 to 4 of every entry (`sd_stale` looks at stream 0 only). Registering an input is the last resort. Not: telling the T2 the time; in the shared way those registers belong to the firmware's session (17.7).
+
+## 21. Sound for programs (`src/stream.inc`, 23 December 2026)
+
+Service +A0, `sound(samples, frames)`: 48 kHz, 16 bits, two channels. fumeos copies the samples into a buffer of 32768 frames and returns how many it took; with 0 frames, how many were not yet heard; -1 if there is no sound. The session has to be up already (`/sound hello`, `/sound up`): a program cannot begin one.
+
+- The first call starts the speaker with a silent ring and waits for the clock of section 20, up to a second. The end of the program, in whatever way, ends it: silence, STOP_IO. Half a second at least between a STOP_IO and the next START_IO.
+- The ring is filled 50 ms ahead (beyond P_HI), in every service that waits and in the clock interrupt's turn. That turn only writes samples; it makes no call to the firmware.
+- **The one exception to 17.2 (D):** a program that computes for a second without calling anything leaves the T2's messages lying. Then the turn makes one look, with all its calls to the firmware. The interrupted code was the program's, in ring 3, and the firmware's own handler is finished, so no call to the firmware is under way; it is as if the program had called a service. The turn's stack has 64 KB for the events that RestoreTPL lets in. Not tried on the Mac.
+- If nobody had a turn in time, there is silence, and the sound goes on behind it. The filters and the cap at -20 dBFS are those of `/sound test`.
+- When the program is over, one line in the log says how it went.
+
+Tried in the simulator (`test/sound.py stream:`): what is heard is what was given, frame for frame. Nothing of it has run on the Mac.
+
+- M (12:33 to 12:36, build bb73e109d8b5): four runs of programs on the Mac, among them a piano of 431392 frames (9 s): never too late, at most 23 ms between two looks, no error. What was heard has not been reported yet.
+
+## 22. The microphone when the T2 refuses access (23 December 2026)
+
+This Mac's T2 answers SET_REMOTE_ACCESS 2 with status 6 every time, and plays all the same (20). 10.4 closed `/sound rec` for that. It now opens under these conditions:
+
+- `/sound test` (or another sound) has run and message 4 gave the time: [t2try] = 1. Otherwise SE_STATUS, and the T2 gets no address.
+- With the microphone's entry in the table only the very same status passes, or 0. Any other ends the attempt, and the entry is taken back before anything was started.
+- Half a second between any STOP_IO and the next START_IO, of either device (`snd_rest`). R (illumos): the T2 fell over at a START_IO of the microphone alone. Their later finding was that they had waited for the answer in an interrupt, which held back the answer itself; since then the microphone starts alone there. Ours waits at the prompt, not in an interrupt.
+- Function 3 is a bus master only from the sign on to the end, as before.
+- The rest of the ring's last page must still be zero at the end. If not, the T2 wrote too far, and `/sound rec` says so. More than that page is not looked at; behind it the IOMMU decides, if it translates for this device (U).
+- `/sound rec` says that this T2 refused access and asks before it starts.
+
+U: whether the T2 writes at all without access. Silence (peak -inf or nearly) or no message 4 would be the harmless ways to fail. The simulator cannot answer this.

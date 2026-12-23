@@ -24,8 +24,9 @@ class Case:
         if got != want: s.fails.append(f'{what}: got {got}, expected {want}')
     def among(s, what, got, want):
         if got not in want: s.fails.append(f'{what}: got {got}, expected one of {sorted(want)}')
+    said = ''
     def cmd(s, op, a=0, c=0, data=b''):
-        r = s.p.cmd(op, a, c, data); s.eq(f'operation {op}: registers and stack lost', r.lost, 0); s.st = r.st; return r
+        r = s.p.cmd(op, a, c, data); s.said += r.text; s.eq(f'operation {op}: registers and stack lost', r.lost, 0); s.st = r.st; return r
     def result(s, what, r, errs, state=None):           # errs: allowed values of snderr, 0 = success; returns True on success
         errs = {errs} if isinstance(errs, int) else set(errs); s.among(what + ': snderr', r.err if r.cf else 0, errs)
         if r.cf and not r.err: s.fails.append(what + ': failed without a reason')
@@ -277,7 +278,27 @@ for v in (1000, 1 << 32, 1 << 63, (1 << 64) - 1, (1 << 64) - 49): flow(f'propert
 flow('property: status', 0, 0, send=on(8, None, patch(17, pack('<I', 5)))); flow('property: no latency', 12, None, send=lambda q, k, m: [] if q == 8 and m[37:41] == pack('<I', T.LTNC) and m[5] == 0x25 else None, playkw=dict(data=music(2000)))
 flow('property: a format of 20 bytes', 0, 16, send=lambda q, k, m: [(0, m[:41] + pack('<Q', 20) + m[49:69])] if q == 8 and m[37:41] == pack('<I', T.PFT) else None)
 for v in (6, 1 << 61, (1 << 64) - 1): flow(f'stream list: count {v}', 0, 15, send=on(27, None, patch(21, pack('<Q', v))))
-flow('access: status', 13, upstate=5, send=on(33, 0, patch(17, pack('<I', 5)))); flow('access: no response', 12, send=on(33, 0, lambda m: []))
+on2 = lambda k, v: v == 2                               # the T2 refuses access (20): once, always but it plays, always and it means it; then the end of it fails
+soft = dict(data=music(2000)); told = lambda *w: lambda c: [c.eq('up says: ' + x, x in c.said, True) for x in w]
+flow('access: status once', 0, 0, 0, playkw=soft, lies=lambda k, v: v == 2 and k == 0, more=told('this time the T2 agreed', 'status 00000006', '20 00 00 00 00 00 00 00 02 00 00 00 00 00 00 00'))
+flow('access: status always, and it plays', 0, 0, 0, playkw=soft, lies=on2, more=lambda c: (told('refused again')(c), c.eq('runs', [x[0] for x in c.sim.runs], [b'Speaker'] * 2 + [b'Digital Mic']), c.play(**soft), c.eq('runs, no second try', len(c.sim.runs), 4), c.rec()))
+flow('access: status always, and it means it', 0, 13, 13, playkw=dict(soft, state=1), reckw=dict(state=1), denies=on2, more=lambda c: c.eq('runs', len(c.sim.runs), 0))
+flow('access: status, and off: status', 13, upstate=5, denies=lambda k, v: True)
+flow('access: status, and off: no response', 12, upstate=5, lies=on2, send=on(33, 1, lambda m: []))
+flow('access: status, and the second: no response', 12, lies=on2, send=on(33, 2, lambda m: []))
+flow('access: status always, no message 4', 0, 0, 13, playkw=dict(soft, state=1), reckw=dict(state=1), lies=on2, stamp=lambda *a: [], more=lambda c: (told('playing without knowing the time', 'about time: 0')(c), c.eq('runs', len(c.sim.runs), 2), c.play(**soft), c.eq('runs, no second try', len(c.sim.runs), 3)))
+flow('access: status always, message 4 never says restarted', 0, 0, playkw=dict(soft, state=1), lies=on2, stamp=lambda k, h, r, x: [(0, h, 7, x)], more=told('the last:'))
+flow('access: status always, message 4 without time or restarted', 0, 0, None, playkw=soft, lies=on2, stamp=lambda k, h, r, x: [(0, 0, 0, x)], more=told('message about time after'))
+flow('access: status always, the microphone before the speaker', 0, None, 13, reckw=dict(state=1), lies=on2, more=lambda c: c.eq('runs', len(c.sim.runs), 0))
+flow('access: status only while the table has no input', 0, 0, 0, playkw=soft, lies=lambda k, v: v == 2 and k != 3, more=lambda c: c.eq('runs', len(c.sim.runs), 3))
+def other(q, k, m, new=[]):                             # another status for the first access after the first message 18
+    if q == 19 and k == 0: new[:] = [1]
+    if q == 33 and new: new.clear(); return [(0, m[:17] + pack('<I', 9) + m[21:])]
+flow('access: another status for the microphone', 0, 0, 13, playkw=soft, reckw=dict(state=1), lies=on2, send=other, more=lambda c: c.eq('runs', len(c.sim.runs), 2))
+flow('access: status until function 3 masters the bus', 0, 0, 0, playkw=soft, needsbm=True, more=lambda c: c.eq('runs', len(c.sim.runs), 2))
+flow('access: status always, no message 4, the second START_IO: status', 0, 13, playkw=dict(soft, state=1), lies=on2, stamp=lambda *a: [], send=on(1, 1, patch(17, pack('<I', 5))))
+flow('access: status always, STOP_IO: status', 0, 13, playkw=soft, lies=on2, send=on(3, 0, patch(17, pack('<I', 5))))
+flow('access: no response', 12, send=on(33, 0, lambda m: []))
 
 # ---- the table, and what the speaker must be
 for name, i, v in (('version 2', 0, 2), ('mark', 1, 0x19870424), ('offset not aligned', 2, T.TABLE + 2), ('offset near the end', 2, (4 << 20) - T.TSIZE + 4), ('offset outside', 2, 4 << 20), ('offset all ones', 2, ONES - 3)):
@@ -633,6 +654,63 @@ def turns():                                            # the clock interrupt's 
 beside('the turn from the clock interrupt', turns)
 def turns_own(): c = Case(); c.up(); n = len(c.sim.log); c.cmd(TURN, 10, 100000); c.eq('the T2 is looked after', len(c.sim.log) - n >= 20, True); return c.end().done()
 if not MODEL: add('the turn from the clock interrupt', turns_own)
+# sound for programs (21): stm_put as the service calls it, the turns in between as the clock gives them
+PUT, DONE = 16, 17
+def stream(name, f, shared=True, slow=False, **fault):
+    def g():
+        c = Beside(**fault) if shared else Case(**fault); c.up(); f(c); return c.end().done()
+    (beside if shared else add)('stream: ' + name, g, slow)
+def heard(c, n0, data, gaps=0):                         # exactly what was given, once, filtered and limited, without fades
+    cap = c.sim.capture[n0:]; ch = T.frames(cap); c.fails += [f'stream: {x}' for x in T.judge(cap, False)]; v = struct.unpack(f'<{len(data) // 2}h', data)
+    want = [[max(-T.CAP, min(T.CAP, round(y * 6554 / 256))) for y in T.bfilter(v[i::2], T.HP300)] for i in (0, 1)]; n = len(want[0])
+    e0 = next(i for i in range(n) if abs(want[0][i]) > 50); g0 = next((i for i in range(len(ch[0])) if abs(ch[0][i]) > 50), None)
+    if g0 is None: c.fails.append('stream: nothing was heard'); return
+    bad = [i for i in range(n) if g0 - e0 + i >= len(ch[0]) or abs(ch[0][g0 - e0 + i] - want[0][i]) > 2 or abs(ch[3][g0 - e0 + i] - want[1][i]) > 2]
+    if gaps == 0: c.eq('stream: frames that differ', (len(bad), bad[:1]), (0, []))
+    else: c.eq('stream: it was cut', len(bad) > 0, True)
+def feed(c, data, turn=8000, turns=2):      # a game: a picture takes `turns` ticks, then it tops up to 9600 frames
+    i = 0; f = data
+    while i < len(f):
+        r = c.cmd(PUT); c.eq('left: no error', r.rax != 0xFFFFFFFF, True)
+        if r.rax == 0xFFFFFFFF: return
+        k = max(0, 9600 - r.rax) * 4 if c.sim.runs and c.st == 2 else 9600 * 4
+        if k: r = c.cmd(PUT, 0, 0, f[i:i + k]); c.eq('taken', r.rax, len(f[i:i + k]) // 4); i += r.rax * 4
+        c.cmd(TURN, turns, turn)
+    for _ in range(100):
+        r = c.cmd(PUT)
+        if r.rax == 0: break
+        c.cmd(TURN, 2, turn)
+    c.eq('it ends', r.rax, 0)
+def game(c): n0 = len(c.sim.capture); d = music(40000); feed(c, d); c.cmd(DONE); c.eq('state', c.st, 1); heard(c, n0, d)
+stream('a game', game); stream('a game, the own way', game, shared=False)
+stream('a game, access refused', game, lies=lambda k, v: v == 2); stream('a game, no time and never restarted', game, lies=lambda k, v: v == 2, stamp=lambda k, h, r, x: [(0, 0, 0, x)])
+def twice(c): game(c); c.play(data=music(3000)); game(c); c.eq('runs', len(c.sim.runs), 3)
+stream('two programs, and /sound test between', twice)
+def full(c):                                            # more than fits, and then only the clock
+    n0 = len(c.sim.capture); d = music(60000); r = c.cmd(PUT, 0, 0, d[:32768 * 4]); c.eq('taken', r.rax, 32768); i = r.rax; r = c.cmd(PUT, 0, 0, d[:400]); c.eq('hardly room', r.rax < 100 + 1, True); extra = r.rax
+    c.cmd(TURN, 200, 8000); c.eq('all is out', c.cmd(PUT).rax, 0); c.cmd(DONE); heard(c, n0, d[:32768 * 4] + d[:extra * 4])
+stream('more than fits', full, lazy=1)
+def alone(c):                                           # a program that computes for 15 s: no call from the turn, but one look a second
+    c.cmd(PUT, 0, 0, music(5000)); n = len(c.sim.calls); c.cmd(TURN, 40, 8000); c.eq('no calls for half a second', len(c.sim.calls), n); c.cmd(TURN, 1500, 8000); k = sum(w == 0x18 for w in c.sim.calls[n:]); c.eq('looks', len(c.sim.calls) > n, True); r = c.cmd(PUT); c.eq('still good', r.rax, 0); c.cmd(DONE); c.eq('state', c.st, 1)
+stream('a program that only computes', alone, lazy=1)
+def lazy(c):                                            # nobody has a turn for 200 ms: silence, no sound twice, and on
+    d = music(12000); n0 = len(c.sim.capture); c.cmd(PUT, 0, 0, d); c.cmd(TURN, 4, 8000); c.cmd(TURN, 1, 200000); c.cmd(TURN, 60, 8000); c.eq('left', c.cmd(PUT).rax, 0); c.cmd(DONE); heard(c, n0, d, 1)
+    x = T.frames(c.sim.capture[n0:])[0]; c.eq('frames with sound', abs(sum(map(bool, x)) - 12000) < 2500, True)
+stream('no turn for 200 ms', lazy, lazy=1)
+def ask(c): r = c.cmd(PUT); c.eq('only a question', (r.rax, len(c.sim.runs), r.st), (0, 0, 1)); c.cmd(DONE)
+stream('only a question', ask)
+def mute(c):
+    r = c.cmd(PUT, 0, 0, music(500)); c.eq('refused', r.rax, 0xFFFFFFFF); t = c.sim.now; r = c.cmd(PUT, 0, 0, music(500)); c.eq('refused again, at once', (r.rax, c.sim.now - t < 50 * MS, len(c.sim.runs)), (0xFFFFFFFF, True, 1)); c.cmd(DONE); c.eq('state', c.st, 1)
+    c.sim.f.pop('stamp'); game(c)
+stream('no message 4, and the next program', mute, stamp=lambda *a: [])
+def jump(c):
+    c.cmd(PUT, 0, 0, music(30000)); c.cmd(TURN, 100, 8000); c.cmd(POLL, 40, 6000); r = c.cmd(PUT, 0, 0, music(500)); c.eq('it ended', r.rax, 0xFFFFFFFF); c.cmd(DONE); c.eq('state', c.st, 1)
+stream('message 4 jumps', jump, lazy=1, stamp=lambda k, h, r, x: [(0, h, r, x + 5000 * (k > 1))])
+def killed(c): c.cmd(PUT, 0, 0, music(30000)); c.cmd(TURN, 10, 8000); c.cmd(DONE); c.eq('state', c.st, 1); n = len(c.sim.capture); c.cmd(POLL, 60, 10000); c.eq('silence', any(c.sim.capture[n:]), False)
+stream('the program is stopped', killed)
+def notup():
+    c = Beside(); r = c.cmd(PUT, 0, 0, music(500)); c.eq('refused', (r.rax, r.st, len(c.sim.calls)), (0xFFFFFFFF, 0, 0)); c.cmd(DONE); c.eq('no calls', len(c.sim.calls), 0); return c.end().done()
+beside('stream: sound is not up', notup)
 def trial(how, good):                                   # tc_mem of fumeos: 1 no memory, 2 to 7 a mapping that is refused, elsewhere, short; 5 to 7 elsewhere for a small one
     def f():
         c = Beside(); r = c.cmd(MEM, how); v = [struct.unpack_from('<4Q', r.data, i) for i in range(0, len(r.data), 32)]; c.eq('CF', r.cf, int(not good)); c.eq('memory asked for', v[0], (1, 6, 46, (1 << 32) - 1))
@@ -680,7 +758,8 @@ session('queue out: slow for a while', 0, 0, complete=lambda q, k, x: [(30 * MS,
 for h in ('0', 'small', 'future', 'right'): session(f'message 4: host time {h}', 0, 0, 0, host=h, playkw=dict(data=music(16500)), reckw=dict(n=18000))
 WAY = dict(playkw=dict(data=music(16500))); WAYS = dict(playkw=dict(data=music(16500), state=1))
 session('message 4: none', 0, 17, stamp=lambda *a: [], **WAYS); session('message 4: one only', 0, 0, 0, stamp=lambda k, h, r, x: [(0, h, r, x)] if k == 0 else [], reckw=dict(n=30000), **WAY)
-session('message 4: never restarted', 0, 17, stamp=lambda k, h, r, x: [(0, h, 0, x)], **WAYS); session('message 4: one of the run before, then the right one', 0, 0, stamp=first(lambda h, r, x: [(0, h, 0, 28800.0), (MS, h, r, x)]), **WAY)
+session('message 4: never restarted', 0, 0, stamp=lambda k, h, r, x: [(0, h, 0, x)], **WAY); session('message 4: no time and never restarted', 0, 0, stamp=lambda k, h, r, x: [(0, 0, 0, x)], **WAY)
+session('message 4: never restarted, and the frames do not fit', 0, 17, stamp=lambda k, h, r, x: [(0, h, 0, x + 100 * k)], **WAYS); session('message 4: one of the run before, then the right one', 0, 0, stamp=first(lambda h, r, x: [(0, h, 0, 28800.0), (MS, h, r, x)]), **WAY)
 session('message 4: on its way for 20 ms', 0, 0, 0, stamp=lambda k, h, r, x: [(20 * MS, h, r, x)], reckw=dict(n=20000), **WAY)
 session('message 4: jumps', 0, 19, stamp=lambda k, h, r, x: [(0, h, r, x + 5000 * (k > 0))], **WAYS); session('message 4: jumps back', 0, 19, stamp=lambda k, h, r, x: [(0, h, r, x - 5000 * (k > 0))], **WAYS)
 session('message 4: restarted', 0, 19, stamp=lambda k, h, r, x: [(0, h, 1, x)] if k == 0 else [(0, h, 0, x), (20 * MS, h, 1, 0.0)], **WAYS)
@@ -746,13 +825,20 @@ def not_needed(): c = Case(); r = c.cmd(HELLO); c.eq('hello on a free T2', (r.cf
 if not MODEL: add('hello is not for a free T2', not_needed)
 def typed():                                            # the commands, as somebody types them
     c = Beside(mark=0); say = lambda x, y='y', far=0: (s.append(c.cmd(10, far, ord(y), x.encode()).text), s[-1])[1]; s = []
-    for x, y, far, want in ((' hello', 'y', 1, 'type this at the Mac'), (' hello', 'n', 0, 'no\n'), ('', 'n', 1, 'SHARED'), (' up', 'y', 0, '/sound hello has to end well'), (' hello', 'y', 0, 'Does it still work'), (' up', 'y', 0, 'sound is up'), (' test', 'y', 0, '[played]'), (' rec', 'y', 0, 'the recording is wiped'), (' off', 'y', 0, 'Does it still work')):
+    for x, y, far, want in ((' hello', 'y', 1, 'type this at the Mac'), (' hello', 'n', 0, 'no\n'), ('', 'n', 1, 'SHARED'), (' up', 'y', 0, '/sound hello has to end well'), (' hello', 'y', 0, 'Does it still work'), (' up', 'y', 0, 'sound is up'), (' test', 'y', 0, '[played]'), (' tune', 'n', 0, 'no\n'), (' tune', 'y', 0, '[played 8000 ms'), (' rec', 'y', 0, 'the recording is wiped'), (' off', 'y', 0, 'Does it still work')):
         n = len(c.sim.calls); say(x, y, far); c.eq(f'/sound{x} {y}: says {want}', want in s[-1], True); c.eq(f'/sound{x} {y}: calls', len(c.sim.calls) > n, x != '' and y == 'y' and not far and want[:1] != '/')
     up, fifth = s[3], None
     for x in (' hello', ' hello', ' hello'): fifth = say(x)
     for what, t in (('up before hello', up), ('the fifth', fifth)): c.eq(what + ': no times, no question', 'in ms' in t or 'Does it still' in t, False)
     c.eq('the fifth: refused', 'four times' in fifth, True); c.eq('levels', max(abs(v) for x in T.frames(c.sim.capture) for v in x) <= T.CAP, True); return c.end().done()
 beside('typed', typed, True)
+def typedrec(spill):                                    # /sound rec, typed, on a T2 that refuses access
+    c = Beside(mark=0, lies=on2, **(dict(spill=True) if spill else {})); s = []
+    for x, want in ((' hello', 'Does it still work'), (' up', 'refused access'), (' rec', '/sound test first'), (' test', '[played]'), (' rec', '[recorded ')):
+        s.append(c.cmd(10, 0, ord('y'), x.encode()).text); c.eq(f'/sound{x}: says {want}', want in s[-1], True)
+    c.eq('the risk is said', 'THIS T2 REFUSED ACCESS' in s[-1], True); c.eq('wiped', 'is wiped' in s[-1], True); c.eq('wrote behind the ring', 'WROTE BEHIND' in s[-1], spill)
+    return c.end().done()
+for x in (False, True): beside('typed rec' + (', behind the ring' if x else ''), lambda x=x: typedrec(x), True)
 for name, a in (('no memory', None), ('memory above 4 GiB', 1 << 32)): session('rec: ' + name, 0, None, 6, alloc=lambda k, f, b, a=a: b if not f else a and a + b, reckw=dict(state=1), more=lambda c: c.play(data=music(3000)))
 
 # and what the own way is tried with, as far as mailbox, commands and the clock of the T2 are not concerned

@@ -531,11 +531,15 @@ tc_master:                      ; esi = 1: function 3 may write into this Mac's 
   movzx ecx,ax
   test ebx,ebx
   jz .off
+  test cl,4                     ; it is already
+  jnz .r
   or ecx,4
   jmp .w
 .off:
   test byte [t2c3],4
   jnz .r                        ; CF clear
+  cmp byte [t2bmup],0           ; for the whole session
+  jne .ok2
   and ecx,~4
   mov byte [t2putb],1
 .w:
@@ -546,6 +550,8 @@ tc_master:                      ; esi = 1: function 3 may write into this Mac's 
 .r:
   pop rbx
   ret
+.ok2:
+  pop rbx
 .ok:
   clc
   ret

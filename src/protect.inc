@@ -753,7 +753,10 @@ grant_thunk:                    ; entered from a fault as if the program had cal
 xtramp:                         ; ring 0, interrupts off, rsp at the program's frame: back to it, after a
 %ifndef TICKSNP                 ; turn for fumeos itself. The program was interrupted in ring 3, so none of
   cmp byte [ownbcm],0           ; our own code is half way through anything
+  jne .turn
+  cmp byte [sndstm],0
   je .go
+.turn:
 %endif
   cmp byte [insvc],0
   jne .go
@@ -800,13 +803,22 @@ xtramp:                         ; ring 0, interrupts off, rsp at the program's f
 
 os_tick:                        ; fumeos's turn while a program runs: the network. Short, and calls that wait
   inc dword [osticks]           ; for the firmware's clock would wait for ever
+  cmp byte [sndstm],0
+  je .net
+  call stm_turn                 ; a program's sound
+.net:
 %ifdef TICKSNP                  ; tests: with a card of the firmware's
   call own_poll
   ret
 %else
+%ifndef T2SIM
+  cmp byte [ownbcm],0
+  je .r
+%endif
   cmp byte [t2way],2            ; the T2 through the firmware's channel: RestoreTPL would run the firmware's events
   je bcm_turn                   ; here, on this small stack. In a turn of ours nothing of it is due (17.2)
   jmp bcm_idle
+.r: ret
 %endif
 
 ; Exceptions and interrupts. On the stack: vector, [error code], rip, cs, rflags, rsp, ss

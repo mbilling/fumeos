@@ -646,8 +646,7 @@ snd_up:                         ; CF if not up
 .acc:
   cmp byte [t2tabk],0           ; a table that makes no sense: nothing will run, and what the T2 would do with it
   je .on                        ; nobody knows. Access stays off
-  mov ecx,2
-  call snd_acc
+  call snd_accon
   jc .die
 .on:
   clc
@@ -676,6 +675,171 @@ snd_up:                         ; CF if not up
   pop rbx
   ret
 
+snd_accon:                      ; access on, for snd_up only (20). If the T2 refuses: off, a second, and on again. If it
+  call .two                     ; refuses that too: go on, as Linux does without knowing, but [t2deny] keeps the status:
+  jc .r                         ; then nothing is recorded, and a silent run comes before the first sound.
+  cmp dword [t2rst],0           ; CF and [snderr]: the session has to end
+  je .r
+  xor ecx,ecx
+  call snd_acc                  ; this has to work, as ever
+  jc .r
+  print `  access off: status 0. Once more in a second\n`
+  push rbx
+  mov ebx,200
+.w:
+  call t2_poll
+  jc .dead
+  mov ecx,5000
+  call t2_stall
+  dec ebx
+  jnz .w
+  pop rbx
+  call .two
+  jc .r
+  mov eax,[t2rst]
+  test eax,eax                  ; clears CF
+  jz .good
+  mov [t2deny],eax
+  cmp byte [t2way],2            ; the own way has function 3 as bus master from the start
+  jne .on
+  call sd_empty                 ; Linux has it on, too. Only if no input stream has an address for the T2 to write to
+  jc .r
+  jnz .left
+  xor ecx,ecx
+  call snd_acc
+  jc .r
+  mov esi,1
+  call tc_master
+  jc .r
+  print `  no input stream in the table. Again, with function 3 as bus master\n`
+  call .two
+  jc .r
+  mov eax,[t2rst]
+  test eax,eax
+  jnz .no
+  mov [t2deny],eax
+  mov byte [t2bmup],1
+  jmp .good
+.no:
+  xor esi,esi
+  call tc_master
+  jc .r
+.on:
+  print `  refused again. fumeos goes on: a run without sound will show whether the T2 plays\n`
+  clc
+.r: ret
+.left:
+  print `  the table has input streams: function 3 stays no bus master\n`
+  jmp .on
+.good:
+  print `  this time the T2 agreed\n`
+  clc
+  ret
+.dead:
+  pop rbx
+  stc
+  ret
+.two:                           ; ask for it. A status is no failure here, but all of it is shown
+  xor esi,esi
+  mov ecx,32
+  call t2_new
+  mov qword [t2tx+21],2
+  mov byte [t2acc],1            ; from here on every end takes it back
+  push rbx
+  call t2_now
+  mov rbx,rax
+  mov ecx,29
+  call t2_must
+  jc .tr
+  cmp dword [t2rst],0
+  je .tr
+  call t2_now
+  sub rax,rbx
+  xor edx,edx
+  mov ecx,1000
+  div rcx
+  print `  after `
+  call putdec
+  print ` us. Sent:`
+  lea rbx,[t2tx]
+  mov ecx,29
+  call .hex
+  print `  answer:`
+  lea rbx,[t2rp]
+  mov ecx,[t2rpn]
+  call .hex
+  mov edi,[t2tab]               ; the table's flags word (6)
+  add edi,8
+  call sm_rd
+  jc .tr
+  print `  the table's flags: `
+  call puthex32
+  print `\n`
+  clc
+.tr:
+  pop rbx
+  ret
+.hex:                           ; rbx = bytes, ecx = how many, 64 at most
+  mov eax,64
+  cmp ecx,eax
+  cmova ecx,eax
+.h:
+  test ecx,ecx
+  jz .he
+  push rcx
+  mov eax,' '
+  call outc
+  movzx eax,byte [rbx]
+  call puthexb
+  pop rcx
+  inc rbx
+  dec ecx
+  jmp .h
+.he:
+  print `\n`
+  ret
+
+sd_empty:                       ; ZF if all input streams of all devices in the table are without buffers. CF: session over
+  push rbx
+  push r12
+  push r13
+  mov edi,[t2tab]
+  add edi,12
+  call sm_rd
+  jc .r
+  movzx r12d,al
+  mov ebx,[t2tab]
+  add ebx,16+132
+.d:
+  test r12d,r12d
+  jz .r                         ; ZF, CF clear
+  xor r13d,r13d
+.s:
+  imul edi,r13d,4836            ; count, address, size (6.2)
+  add edi,ebx
+  xor edx,edx
+  mov ecx,5
+.w:
+  call sm_rd
+  jc .r
+  or edx,eax
+  add edi,4
+  dec ecx
+  jnz .w
+  test edx,edx
+  jnz .r
+  inc r13d
+  cmp r13d,5
+  jb .s
+  add ebx,T2_DEVN
+  dec r12d
+  jmp .d
+.r:
+  pop r13
+  pop r12
+  pop rbx
+  ret
+
 snd_acc:                        ; ecx = 0 or 2: SET_REMOTE_ACCESS. CF and [snderr] if it did not work
   push rcx
   xor esi,esi
@@ -692,6 +856,24 @@ snd_acc:                        ; ecx = 0 or 2: SET_REMOTE_ACCESS. CF and [snder
   call t2_must
   pop rcx
   jc .r
+  test ecx,ecx
+  jz .must
+  cmp dword [t2deny],0          ; it refuses every time, and plays all the same: only the same refusal passes (22)
+  je .must
+  push rax
+  mov eax,[t2rst]
+  cmp eax,[t2deny]
+  je .same
+  test eax,eax
+  jnz .other
+  print `  with the microphone in the table, or just out of it, the T2 agreed\n`
+.same:
+  pop rax
+  clc
+  ret
+.other:
+  pop rax
+.must:
   call t2_okst
   jc .r
   test ecx,ecx                  ; clears CF
@@ -1554,6 +1736,8 @@ snd_late:                       ; rax = position: CF if the device has overtaken
   push rax
   cmp byte [sndrun],0
   je .no
+  cmp byte [sndstm],0           ; a program's stream: stm_pump sees to that
+  jne .no
   cmp dword [sndst],SS_REC
   je .rec
   push rcx
@@ -1622,13 +1806,23 @@ snd_stamp:                      ; UPDATE_TIMESTAMP in t2rx, 45 bytes or more. Cl
 .s:
   call t2_now
   mov r14,rax                   ; received
+  mov ecx,[t2four]              ; the first few are kept, to be printed
+  dec ecx
+  cmp ecx,4
+  jae .kept
+  lea rdx,[t2ftm]
+  sub rax,[sndt0]
+  mov [rdx+rcx*8],rax
+  mov [rdx+rcx*8+t2ffr-t2ftm],r12
+.kept:
   mov r13,[t2rx+21]             ; the T2's time for it, on our clock
   cmp byte [t2way],2
   jne .host
   cmp byte [sndrd],0            ; the shared way: nobody told the T2 the time. That of receipt takes its place, if
   jne .own                      ; the message cannot have lain there for long
   test ebx,ebx
-  jz .r                         ; perhaps from the run before
+  jz .hold
+.first:
   mov [tchost],r13
   mov [tcrcv],r14
   mov rax,r14
@@ -1637,6 +1831,34 @@ snd_stamp:                      ; UPDATE_TIMESTAMP in t2rx, 45 bytes or more. Cl
   jbe .own
   mov dword [sndter],SE_LATE
   jmp .r
+.hold:                          ; not "restarted": perhaps from the run before. The MacBook Pro 16,1, which refuses access,
+  mov rax,r14                   ; never says it (20). Two of them, one turn of the ring apart in frames and in time, are
+  sub rax,[tcemp]               ; the clock of this run
+  cmp rax,TC_LATE
+  ja .r
+  mov eax,[sndrng]
+  mov ecx,62500
+  mul rcx
+  mov ecx,3
+  div rcx                       ; one turn, ns
+  mov rdx,r14
+  sub rdx,[sndhtm]
+  sub rdx,rax
+  jns .h1
+  neg rdx
+.h1:
+  mov eax,[sndrng]
+  add rax,[sndhfr]
+  mov [sndhfr],r12
+  mov [sndhtm],r14
+  cmp byte [sndhld],0
+  mov byte [sndhld],1
+  je .r
+  cmp rax,r12
+  jne .r
+  cmp rdx,2*TC_LATE
+  ja .r
+  jmp .first
 .host:
   cmp r13,[sndt0]
   jb .r                         ; from the run before
@@ -1721,9 +1943,11 @@ snd_stamp:                      ; UPDATE_TIMESTAMP in t2rx, 45 bytes or more. Cl
 snd_go:                         ; rax = device number: START_IO, and the first message about time. CF: eax = why.
   push rbx                      ; Whatever happens, snd_halt comes next
   mov byte [sndrd],0
+  mov byte [sndhld],0
   mov byte [sndrun],0
   mov dword [sndter],0
   mov [sndio],rax
+  mov dword [t2four],0
   mov rsi,rax
   xor ecx,ecx
   call t2_new
@@ -1746,7 +1970,12 @@ snd_go:                         ; rax = device number: START_IO, and the first m
   jne .ok
   call t2_now
   sub rax,rbx
-  cmp rax,500*MS
+  mov ecx,500*MS
+  cmp byte [sndhld],0           ; one came, and the next must confirm it
+  je .lim
+  add ecx,ecx
+.lim:
+  cmp rax,rcx
   mov eax,SE_NOTS
   ja .no
   mov ecx,500
@@ -1766,6 +1995,36 @@ snd_go:                         ; rax = device number: START_IO, and the first m
   pop rbx
   ret
 
+snd_times:                      ; the first messages 4 of the last run. Clobbers rax rcx rdx rsi rdi
+  push rbx
+  push r12
+  xor ebx,ebx
+  mov r12d,[t2four]
+  cmp r12d,4
+  jbe .l
+  mov r12d,4
+.l:
+  cmp ebx,r12d
+  jae .r
+  print `  message about time after `
+  lea rax,[t2ftm]
+  mov rax,[rax+rbx*8]
+  xor edx,edx
+  mov ecx,MS
+  div rcx
+  call putdec
+  print ` ms: frame `
+  lea rax,[t2ffr]
+  mov rax,[rax+rbx*8]
+  call putdec
+  print `\n`
+  inc ebx
+  jmp .l
+.r:
+  pop r12
+  pop rbx
+  ret
+
 snd_halt:                       ; STOP_IO. CF: it was not answered as it should be, and the session is over
   mov rsi,[sndio]
   mov qword [sndio],0
@@ -1779,13 +2038,46 @@ snd_halt:                       ; STOP_IO. CF: it was not answered as it should 
   jc .no
   call t2_okst
   mov byte [sndhlt],0
-  jnc .r
+  jnc .ok
   mov byte [sndhlt],1
   mov eax,SE_STATUS
   call t2_die
 .no:
   stc
-.r: ret
+  ret
+.ok:
+  push rax
+  call t2_now
+  mov [sndoff],rax
+  pop rax
+  clc
+  ret
+
+snd_rest:                       ; half a second from the last STOP_IO to the next START_IO (20). CF: the session is over
+  push rax
+  push rbx
+  push rcx
+.l:
+  mov rbx,[sndoff]
+  test rbx,rbx                  ; clears CF
+  jz .r
+  call t2_now
+  sub rax,rbx
+  mov ecx,500*MS
+  cmp rcx,rax
+  jb .ok
+  call t2_poll
+  jc .r
+  mov ecx,5000
+  call t2_stall
+  jmp .l
+.ok:
+  clc
+.r:
+  pop rcx
+  pop rbx
+  pop rax
+  ret
 
 ; ---- the speaker (7.3, 10) ----
 snd_hush:                       ; zero the ring from [sndz] to [sndw]. While a session goes on it is looked after.
@@ -1951,6 +2243,7 @@ snd_one:                        ; ecx = sample, 16 bits signed; rdi = memory of 
   cvtsd2si eax,xmm0
   ret
 
+BLIND equ 2880                  ; frames: 60 ms
 snd_play:                       ; rsi = samples, 48 kHz, signed 16 bits, stereo; rcx = frames. Back when played and
   push rbx                      ; stopped: rax = frames played, fewer after Esc
   push rbp
@@ -1999,6 +2292,61 @@ snd_play:                       ; rsi = samples, 48 kHz, signed 16 bits, stereo;
 .lat:
   mov [sndlat],eax
   mov dword [sndst],SS_PLAY
+  cmp dword [t2deny],0
+  je .agreed
+  cmp byte [t2try],1
+  je .agreed
+  ja .blind
+  print `  first without a sound, because the T2 refused access\n`
+  mov rax,[rbx+SD_ID]           ; the ring is silent: START_IO, the first message about time, STOP_IO
+  call snd_go
+  jnc .runs
+  cmp eax,SE_NOTS
+  jne .fail
+  call snd_halt
+  jc .dead
+  print `  START_IO was accepted; messages about time: `
+  mov eax,[t2four]
+  call putdec
+  print `, unknown ones so far: `
+  mov eax,[t2odd]
+  call putdec
+  print `\n`
+  cmp dword [t2four],0
+  je .none
+  print `  the last:`
+  push rbx
+  lea rbx,[t2fmsg]
+  mov ecx,45
+  call snd_accon.hex
+  pop rbx
+  call snd_times
+.none:
+  mov byte [t2try],2
+  mov r12d,100
+.rest2:
+  call t2_poll
+  jc .dead
+  mov ecx,5000
+  call t2_stall
+  dec r12d
+  jnz .rest2
+  jmp .blind
+.runs:
+  call snd_halt
+  jc .dead
+  mov byte [t2try],1
+  print `  the T2 runs the speaker all the same\n`
+  call snd_times
+  mov r12d,100                  ; half a second between STOP_IO and the next START_IO
+.rest1:
+  call t2_poll
+  jc .dead
+  mov ecx,5000
+  call t2_stall
+  dec r12d
+  jnz .rest1
+.agreed:
   mov rax,[rbx+SD_ID]
   call snd_go
   jc .fail
@@ -2115,6 +2463,69 @@ snd_play:                       ; rsi = samples, 48 kHz, signed 16 bits, stereo;
   mov ecx,1000
   call t2_stall
   jmp .loop
+
+.blind:                         ; it runs, and nobody says where it is: at most a quarter second, written at once a
+  print `  playing without knowing the time. Listen\n`   ; little ahead of the start, and STOP_IO before the ring comes round
+  cmp qword [sndn],12000
+  jbe .bn
+  mov qword [sndn],12000
+.bn:
+  mov eax,[sndrng]
+  sub eax,2*BLIND
+  cmp [sndn],rax
+  jbe .bfit
+  mov [sndn],rax
+.bfit:
+  mov rax,[rbx+SD_ID]
+  mov [sndio],rax
+  mov dword [t2four],0
+  mov rsi,rax
+  xor ecx,ecx
+  call t2_new
+  mov ecx,21
+  call t2_must
+  jc .dead
+  call t2_okst
+  mov eax,SE_STATUS
+  jc .fail
+  call t2_now
+  mov r13,rax
+  mov qword [sndz],BLIND
+  mov qword [sndw],BLIND
+.bl:
+  mov rbx,[sndsrc]
+  mov rax,[sndi]
+  cmp rax,[sndn]
+  jae .bw
+  lea rbx,[rbx+rax*4]
+  movsx ecx,word [rbx]
+  lea rdi,[sndflt]
+  call snd_one
+  push rax
+  push rax
+  movsx ecx,word [rbx+2]
+  lea rdi,[sndflt+64]
+  call snd_one
+  mov edx,eax
+  pop rcx
+  pop rcx
+  mov rax,[sndw]
+  inc qword [sndw]
+  call snd_frame
+  jc .dead
+  inc qword [sndi]
+  jmp .bl
+.bw:                            ; until it has been heard
+  call t2_poll
+  jc .dead
+  call t2_now
+  sub rax,r13
+  mov rcx,340*MS
+  cmp rax,rcx
+  jae .done
+  mov ecx,1000
+  call t2_stall
+  jmp .bw
 
 .done:                          ; the end
   call snd_halt
@@ -2467,6 +2878,7 @@ snd_rec:                        ; rdi = room, rcx = frames: 48 kHz, 16 bits sign
   cmp rcx,REC_MAX
   ja .no
   mov [sndsrc],rdi
+  mov byte [sndpst],0
   mov r15,rcx                   ; the room
   mov [sndn],rcx
   mov qword [sndi],0
@@ -2475,6 +2887,15 @@ snd_rec:                        ; rdi = room, rcx = frames: 48 kHz, 16 bits sign
   mov eax,SE_STATE
   cmp dword [sndst],SS_UP
   jne .wipe0
+  mov eax,[t2deny]              ; no access: the T2 gets an address in this Mac's memory only after it has shown that
+  test eax,eax                  ; the speaker runs and its clock with it (22)
+  jz .may
+  cmp byte [t2try],1
+  je .may
+  mov [sndsts],eax
+  mov eax,SE_STATUS
+  jmp .wipe0
+.may:
   mov eax,SE_BAD
   cmp byte [t2tabk],0
   je .wipe0
@@ -2530,6 +2951,9 @@ snd_rec:                        ; rdi = room, rcx = frames: 48 kHz, 16 bits sign
   mov [sndbk],rax
   mov [sndbd],rdx
 .have:
+  call snd_rest
+  mov eax,SE_CHAN
+  jc .wipe0
   mov esi,1                     ; the sign first. No sign, no recording
   call snd_sign
   mov eax,SE_STATE
@@ -2624,8 +3048,18 @@ snd_rec:                        ; rdi = room, rcx = frames: 48 kHz, 16 bits sign
   call mic_off
   xor esi,esi
   call tc_master
+  mov rdi,[sndbk]               ; the rest of the last page is nobody's: if it was written to, the T2 went too far
+  mov ecx,[sndbs]
+  add rdi,rcx
+  neg ecx
+  and ecx,4095
+  xor eax,eax
+  repe scasb
+  setne [sndpst]
   mov rdi,[sndbk]
   mov rcx,[sndbs]
+  add rcx,4095
+  and rcx,-4096
   xor eax,eax
   rep stosb
   call snd_fwipe
@@ -2737,22 +3171,37 @@ snd_poll:                       ; the time, receive, answer -> rax = state. Harm
   dec eax
   cmp eax,2
   ja .r
-  test eax,eax
-  jnz .p
-  cmp byte [t2way],2            ; the shared way, and nothing runs: every 20 ms is enough, each look is several calls
-  jne .p                        ; to the firmware
+  call stm_pump
+  push rdx
+  mov edx,5*MS                  ; a program's stream
+  cmp byte [sndstm],1
+  je .slow
+  mov edx,20*MS                 ; the shared way, and nothing runs: every 20 ms is enough, each look is several calls
+  test eax,eax                  ; to the firmware
+  jnz .p0
+  cmp byte [t2way],2
+  je .slow
+.p0:
+  pop rdx
+  jmp .p
+.slow:
   push rcx
   call t2_now
   mov rcx,rax
   sub rax,[tcpol]
-  cmp rax,20*MS
+  cmp rax,rdx
   jb .soon
   mov [tcpol],rcx
 .soon:
   pop rcx
+  pop rdx
   jb .r
 .p:
   call t2_poll
+  cmp byte [sndstm],2
+  jne .r
+  call stm_stop
+  mov byte [stmno],1
 .r:
   mov eax,[sndst]
   clc
@@ -2836,6 +3285,10 @@ snd_off:                        ; the end of the session, whatever state it is i
   inc ebx
   jmp .close
 .st:
+  print `[access off: status `
+  mov eax,[t2rst]
+  call puthex32
+  print `]\n`
   call t2_okst
   adc ebx,0
 .close:
@@ -2913,16 +3366,17 @@ cmd_sound:                      ; rsi = what follows /sound
   jmp .next
 .n2:
   inc ebx
-  cmp ebx,5
+  cmp ebx,6
   jb .w
 .usage:
   print `  /sound        look whether the T2's sound can be used; changes nothing\n`
   print `  /sound hello  if the firmware uses the T2: does its sound answer beside the keyboard? No sound yet\n`
   print `  /sound up     begin; /sound off ends it\n`
   print `  /sound test   a quiet tone, left, then right\n`
+  print `  /sound tune   eight seconds of music, as quiet; Esc stops it\n`
   print `  /sound rec    three seconds of microphone\n`
   jmp .r
-.words: db 'off',0,'up',0,'test',0,'rec',0,'hello',0
+.words: db 'off',0,'up',0,'test',0,'rec',0,'hello',0,'tune',0
 .have:
   test ebx,ebx
   jz .off
@@ -2936,6 +3390,8 @@ cmd_sound:                      ; rsi = what follows /sound
   jne .notup
   cmp ebx,2
   je .test
+  cmp ebx,5
+  je .tune
   jmp .rec
 .far:
   print `[type this at the Mac]\n`
@@ -3018,6 +3474,12 @@ cmd_sound:                      ; rsi = what follows /sound
   call snd_up
   jc .fail
   call tc_tell
+  cmp dword [t2deny],0
+  je .upok
+  print `[sound is up, but the T2 refused access. /sound test tries it without a sound first,\n`
+  print ` and plays only if that works. /sound rec only after that]\n`
+  jmp .r
+.upok:
   print `[sound is up. Look at the list before /sound test]\n`
   jmp .r
 .notnew:
@@ -3049,8 +3511,10 @@ cmd_sound:                      ; rsi = what follows /sound
   call .tone
   jc .fail
   print `[played]\n`
+.told:
   cmp byte [t2way],2
   jne .r
+  call snd_times
   print `[the T2 said it began at `    ; what clock that is, nobody knows (17.11)
   mov rax,[tchost]
   call puthex64
@@ -3058,6 +3522,35 @@ cmd_sound:                      ; rsi = what follows /sound
   mov rax,[tcrcv]
   call puthex64
   print ` ns]\n`
+  jmp .r
+.tune:
+  cmp dword [sndspe],0
+  jne .nospk
+  cmp byte [t2try],2            ; only a quarter second would be heard
+  je .noclk
+  print `Eight seconds of music, as quiet as /sound test. Esc stops it. If a format is not what it\n`
+  print `says, it may be loud. If it does not end: hold the power button.\n`
+  call .ask
+  jc .r
+  mov rdi,[RESP]
+  call snd_tune
+  mov dword [sndgap],0
+  mov rsi,[RESP]
+  mov ecx,TUNE_N
+  call snd_play
+  jc .fail
+  print `[played `
+  xor edx,edx
+  mov ecx,48
+  div rcx
+  call putdec
+  print ` ms; longest time between two looks at the T2: `
+  mov eax,[sndgap]
+  call putdec
+  print ` us]\n`
+  jmp .told
+.noclk:
+  print `[the T2 does not say where the speaker is: /sound test only]\n`
   jmp .r
 .nospk:
   mov eax,[sndspe]
@@ -3094,6 +3587,16 @@ cmd_sound:                      ; rsi = what follows /sound
   print `This records three seconds with the built-in microphone, shows how loud it was, and\n`
   print `wipes it. The T2 writes into this Mac's memory for that: on some Linux machines that\n`
   print `crashed the Mac. Nothing is stored or sent, and the model does not get it.\n`
+  cmp dword [t2deny],0
+  je .rask
+  cmp byte [t2try],1
+  je .rrisk
+  print `[the T2 refused access: /sound test first. Only if it plays by its clock]\n`
+  jmp .r
+.rrisk:
+  print `THIS T2 REFUSED ACCESS, though it plays. Nobody knows what it does with the microphone: the\n`
+  print `Mac may stop, restart or switch off. Save everything first.\n`
+.rask:
   call .ask
   jc .r
   mov rdi,[RESP]
@@ -3114,6 +3617,8 @@ cmd_sound:                      ; rsi = what follows /sound
   mov eax,[sndrms]
   call sn_db
   print `, before amplification]\n`
+  call .past
+  call snd_times
   test r12,r12
   jz .wipe
   cmp dword [sndspe],0
@@ -3139,7 +3644,14 @@ cmd_sound:                      ; rsi = what follows /sound
   rep stosd
   print `[the recording is wiped]\n`
   ret
+.past:
+  cmp byte [sndpst],0
+  je .pr
+  print `[THE T2 WROTE BEHIND THE ROOM IT WAS GIVEN: restart the Mac, and no more /sound rec]\n`
+.pr: ret
+
 .rfail:
+  call .past
   cmp byte [sndbeg],0
   je .fail
   print `[THE MICROPHONE MAY STILL BE ON: restart the Mac]\n`
@@ -3208,6 +3720,78 @@ cmd_sound:                      ; rsi = what follows /sound
 .ask:
   print `Go on? (y/n) `
   jmp snd_ask
+
+TUNE_N equ 384000               ; 8 s
+snd_tune:                       ; rdi = room for TUNE_N frames: the Ode to Joy, 120 beats a minute. Clobbers the usual
+  push rbx
+  push rbp
+  push r12
+  lea rsi,[.notes]
+.note:
+  mov ebx,[rsi]                 ; what the phase grows by in a frame: 2^32 is a whole wave
+  mov ebp,[rsi+4]               ; frames
+  add rsi,8
+  test ebp,ebp
+  jz .r
+  xor r8d,r8d                   ; phase
+  xor r12d,r12d                 ; frame of the note
+.f:
+  mov eax,r8d                   ; a sine from two parabolas: x = -32768 to 32767, y = x (32768 - |x|) / 2^13
+  sar eax,16
+  mov ecx,eax
+  neg ecx
+  cmovs ecx,eax                 ; |x|
+  mov edx,32768
+  sub edx,ecx
+  imul eax,edx
+  sar eax,13
+  mov ecx,eax                   ; and 0.225 (y |y| - y) more
+  neg ecx
+  cmovs ecx,eax
+  sub ecx,32768
+  imul ecx,eax
+  sar ecx,15
+  imul ecx,7373
+  sar ecx,15
+  add eax,ecx
+  mov ecx,ebp                   ; louder in 10 ms, then softer to nothing at the end of the note
+  sub ecx,r12d
+  cmp r12d,480
+  jae .env
+  imul ecx,r12d
+  push rax
+  mov eax,ecx
+  xor edx,edx
+  mov ecx,480
+  div ecx
+  mov ecx,eax
+  pop rax
+.env:
+  imul eax,3277                 ; -20 dBFS, as the tone of /sound test
+  sar eax,15
+  imul eax,ecx
+  cdq
+  idiv ebp
+  mov [rdi],ax
+  mov [rdi+2],ax
+  add rdi,4
+  add r8d,ebx
+  inc r12d
+  cmp r12d,ebp
+  jb .f
+  jmp .note
+.r:
+  pop r12
+  pop rbp
+  pop rbx
+  ret
+.E equ 58989148                 ; Hz * 2^32 / 48000: E5 659.26, F5 698.46, G5 783.99, D5 587.33, C5 523.25
+.F equ 62496830
+.G equ 70150318
+.D equ 52553354
+.C equ 46819716
+.notes: dd .E,24000,.E,24000,.F,24000,.G,24000,.G,24000,.F,24000,.E,24000,.D,24000
+  dd .C,24000,.C,24000,.D,24000,.E,24000,.E,36000,.D,12000,.D,48000,0,0
 
 sn_state:                       ; [sndst] in words
   mov ecx,[sndst]

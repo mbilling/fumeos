@@ -10,6 +10,7 @@
 ;   answers questions   11 a = 1: from now on the sign cannot be shown, 0: it can   12 snd_hello
 ;   13 os_tick of src/protect.inc, a times, c us apart: fumeos's turn from the clock interrupt   14 tc_mem of fumeos itself, with
 ;   made-up firmware calls, a = what they do wrong; data = what it asked of them   15 data = [sndthn], [sndthf]
+;   16 stm_put, data = samples   17 stm_done, the program is over
 ; For 13 and 14 test/sound.py takes the routines out of src/ as they are, into parts.inc.
 ; The simulator can say that a firmware call is cut off, as a program's time limit does it: the command ends there.
 ; The firmware's channel is a protocol of this program's own, with the five functions of 17.1 in the Microsoft convention, and a
@@ -27,7 +28,7 @@ org 0x400000
 %define T2SIM
 %include "macros.inc"
 DATA_MAX equ 1920004
-ROOM_N   equ 240000*4
+ROOM_N   equ 384000*4             ; the tune of cmd_sound
 TEXT_MAX equ 1<<20
 SSTACK   equ 65536
   db 0x7F,'ELF',2,1,1,0
@@ -98,14 +99,14 @@ next:
   jc quit
   mov eax,[cmdb]
   dec eax
-  cmp eax,15
+  cmp eax,17
   jae quit
   lea rcx,[ops]
   movsxd rax,dword [rcx+rax*4]
   add rax,rcx
   jmp rax
 ops: dd do_look-ops,do_up-ops,do_play-ops,do_rec-ops,do_poll-ops,do_off-ops,do_vars-ops,do_rd-ops,do_wr-ops
-  dd do_cmd-ops,do_nosign-ops,do_hello-ops,do_turn-ops,do_mem-ops,do_clock-ops
+  dd do_cmd-ops,do_nosign-ops,do_hello-ops,do_turn-ops,do_mem-ops,do_clock-ops,do_put-ops,do_done-ops
 quit:
   xor edi,edi
 exit:
@@ -213,6 +214,15 @@ do_mem:                         ; the data: four numbers of 8 bytes for each cal
   xor eax,eax
   repe scasb
   jne bad
+  jmp answer
+do_put:
+  lea rsi,[data]
+  mov ecx,[cmdb+8]
+  shr ecx,2
+  sent stm_put
+  jmp answer
+do_done:
+  sent stm_done
   jmp answer
 do_clock:
   mov rax,[sndthn]
@@ -897,6 +907,7 @@ puthexb:
 %include "t2.inc"
 %include "t2chan.inc"
 %include "sound.inc"
+%include "stream.inc"
 bcm_poll:                       ; for os_tick: the network is not here
   ret
 %define PciMap 72

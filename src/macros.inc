@@ -230,7 +230,7 @@ TSS_SIZE  equ 104+8192+1
   call uz_ok
 %endmacro
 %endif
-SVC_COUNT equ 20
+SVC_COUNT equ 21
 RXWAIT    equ 300000           ; ms: the model may think for a while; the API sends pings
 PRT_HEAD  equ 24+MAXPART*PT_SIZE
 ; a named part

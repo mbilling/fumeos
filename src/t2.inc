@@ -450,6 +450,10 @@ t2_plead:                       ; ebx = why it ends. If a device runs, or may: S
   mov ecx,29
   call t2_call
   jc .un
+  print `[access off: status `
+  mov eax,[t2rst]
+  call puthex32
+  print `]\n`
   cmp dword [t2rst],0           ; it may also refuse
   je .r
 .un:
@@ -1047,6 +1051,15 @@ t2_msg:                         ; the message in t2rx, [t2rxn] bytes. CF if it c
   lea rcx,[t2pend]
   mov eax,[t2rx]
   mov [rcx+rdx*4],eax
+  inc dword [t2four]
+  push rsi
+  push rdi
+  lea rsi,[t2rx]
+  lea rdi,[t2fmsg]
+  mov ecx,6
+  rep movsq
+  pop rdi
+  pop rsi
   cmp dword [t2rxn],45
   jb .odd
   call snd_stamp

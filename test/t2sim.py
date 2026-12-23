@@ -32,11 +32,14 @@ class Sim:
     mbox(n, value)                a mailbox reply (n from 0): a list of (delay in ns, value) in place of it, or None
     complete(sq, n, fields)       a completion, fields = [result, bytes, sq, index, status, flags]: a list of (delay, fields), or None
     send(num, n, bytes)           a message of the T2, the nth of its number: a list of (delay, bytes), or None
+    spill                         the microphone also writes one byte behind its ring
+    lazy                          message 4 may be answered late
     stamp(k, host, restarted, sample)   message 4 number k of a run: a list of (delay, host, restarted, sample) or (..., device), or None
     hang = (ms after START_IO, ms)      the program stands still, once
     deaf                          STOP_IO is not carried out and not answered: the device goes on
     mark                          what an earlier copy of fumeos left in the firmware's memory
     denies(n, v)                  true: the T2 refuses the nth SET_REMOTE_ACCESS, v = 0 or 2: a status, and access stays as it was
+    lies(n, v)                    true: the same, but access is as it was asked for
     alloc(n, function, address)   the nth allocation: None refuses it, a number is the address for the T2"""
     def __init__(s, seed=1, size=8 << 20, mic='f32', mic_ch=3, mic_level=0.004, mic_dc=0.0, **fault):
         s.f = fault; s.rnd = random.Random(seed); s.wrong = []; s.log = []; s.now = T0; s.heap = []; s.order = 0; s.t = T0
@@ -362,7 +365,7 @@ class Sim:
         if kind == 2:
             if num != 34 or len(m) != 21 or dev: s.bad('response', num, 'of', len(m), 'bytes for device', dev); return
             if tag in s.owed:
-                if s.now > s.owed.pop(tag): s.bad('message 4 answered after more than 50 ms')
+                if s.now > s.owed.pop(tag) and 'lazy' not in s.f: s.bad('message 4 answered after more than 50 ms')
             elif tag in s.maybe: s.maybe.discard(tag)
             else: s.bad('message 34 with a tag nobody waits for:', tag)
             return
@@ -421,7 +424,10 @@ class Sim:
             if v: s.foreign()
             k = s.naccess; s.naccess += 1
             if 'denies' in s.f and s.f['denies'](k, v): status = 5
+            elif 'lies' in s.f and s.f['lies'](k, v): status = 6; s.access = v
+            elif 'needsbm' in s.f and v and not s.cmdreg[3] & 4: status = 6
             else: s.access = v
+            if v and status: s.denied = True
         elif not d: s.bad('message', num, 'for unknown device', dev); status = 5
         elif num in (24, 26): ids = [x.id for x in (d.ins if num == 24 else d.outs)]; body = q('<Q', len(ids)) + b''.join(q('<Q', i) for i in ids)
         elif num == 7:
@@ -436,8 +442,10 @@ class Sim:
         elif num == 0:
             if d not in (s.speaker, s.microphone): s.bad('START_IO of', d.name)
             if s.io: s.bad('START_IO while a device runs')
-            if s.access != 2: s.bad('START_IO without remote access')
-            if d is s.microphone and not s.micring: s.bad('START_IO of the microphone without a ring')
+            if s.access != 2 and 'denies' in s.f: status = 6; s.refuse(d.id)    # it said so before
+            elif s.access != 2: s.bad('START_IO without remote access')
+            if status: pass
+            elif d is s.microphone and not s.micring: s.bad('START_IO of the microphone without a ring')
             else: s.start(d)
         elif num == 2:
             if d.id not in s.io and d.id not in s.refused: s.bad('STOP_IO of a device that does not run')
@@ -450,6 +458,7 @@ class Sim:
             e = TABLE + 16 + i * DEV; n, addr, size = struct.unpack_from('<IQQ', s.bar0, e + 132)
             if (s.bar0[e + 128] or addr) and (i != s.mineat or not s.micring): s.bad('remote access is turned on while entry', i, f'of the table has the input address {addr:x}h of an earlier owner')
     runs0 = 0; state = 0                                # runs before this session; what the program said last
+    denied = False                                      # it refused access: then the host may try as a bus master (20)
     deafto = fn3 = False; micring = None; halted = {}; served = 0; sign = micopen = False
     # ---- a device runs
     def refuse(s, dev): s.refused.add(dev); s.io.pop(dev, None); s.mic = None       # for a START_IO answered with a status
@@ -526,12 +535,13 @@ class Sim:
         p = max(0, (t - s.mic) * 48000 // 1000000000)
         if p <= s.micdone: return
         s.mic_make(p); o, size = s.micring; f = s.micframe; R = size // f
+        if 'spill' in s.f: s.mem[o + size] = 1              # it goes on behind the ring
         while s.micdone < p: i = s.micdone % R; n = min(p - s.micdone, R - i); s.mem[o + i * f:o + (i + n) * f] = s.micraw[s.micdone * f:(s.micdone + n) * f]; s.micdone += n
     # ---- after a command of the test, and at the end
     def settle(s):
         if s.low is not None: s.bad('only half of the time was written')
         if s.push: s.bad('only part of a mailbox message was written')
-        if s.gone: return
+        if s.gone or s.state == 2: return                # 2: a program's stream goes on
         if s.ring is not None and s.ring + s.ringsize <= len(s.bar0) and any(s.bar0[s.ring:s.ring + s.ringsize]) and s.touched(): s.bad('the ring of the speaker is not all zeros at the end')
         if s.io: s.bad('a device still runs')
         if s.halted: s.halted = {}

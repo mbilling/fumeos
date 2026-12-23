@@ -195,6 +195,7 @@ if part('core'):
         need('rax=0x78 ' in res()['content'], res()); print('ok   the example in the instructions, in assembly, runs')
         tool('badasm', 'different sizes', 'near: ', error=True); tool('badlabel', 'undefined label', 'near: nowhere', error=True); tool('noasm', 'must be asm', error=True)
         tool('mpcount', f'{R0}=0x0 ', error=False); print('ok   the cores service offers no other cores')
+        tool('nosound', f'{R0}=0x3 ', error=False); print('ok   the sound service says that there is no sound')
         tool('wt1', f'{R0}=0x1 ', error=False); tool('wt2', f'{R0}=0x2 ', error=False); tool('wt3', f'{R0}=0x4 ', error=False); tool('wt4', f'{R0}=0x3 ', error=False)
         print('ok   /test: its four programs run and return')
         tool('output', f'{R0}=0x2a', error=False)          # and the next program, in the same arena, still runs

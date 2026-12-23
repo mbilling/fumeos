@@ -67,6 +67,14 @@ t2tabk: resb 1                  ; t2tab is checked
 t2micw: resb 1                  ; the microphone's entry may be written
 t2acc: resb 1                   ; the T2 was told that it has access
 t2unan: resb 1                  ; a message of the end was not answered
+t2try: resb 1                   ; the T2 refused access. 1: a silent run went well all the same; 2: it runs, but says no time
+t2bmup: resb 1                  ; function 3 masters the bus for the whole session (20)
+alignb 4
+t2four: resd 1                  ; messages 4 since the last START_IO, and the last of them
+t2fmsg: resb 48
+t2ftm:  resq 4                  ; when the first of them came, ns after START_IO was sent, and the frame in each
+t2ffr:  resq 4
+t2deny: resd 1                  ; the status with which it refused access twice, 0: it did not
 ; the shared way (t2chan.inc). Of three: not used, out, in
 tcstop: resb 1                  ; not one more call to the firmware's channel until the Mac restarts. Also set during each
                                 ; call: if that is cut off, it stays so
@@ -103,6 +111,8 @@ sndspe: resd 1                  ; why the speaker cannot be used, 0: it can
 sndrng: resd 1                  ; the ring of the running device, frames
 sndlat: resd 1                  ; its latency
 sndrd: resb 1                   ; the clock below is set
+sndhld: resb 1                  ; a first message 4 without "restarted" waits for the next to confirm it (20)
+sndpst: resb 1                  ; the T2 wrote behind the microphone's ring
 sndrun: resb 1                  ; the loop is past its beginning
 sndbeg: resb 1                  ; the microphone was, or may have been, started and not surely stopped
 sndhlt: resb 1                  ; STOP_IO was sent, and not answered as it should be
@@ -110,6 +120,8 @@ sndfch: resb 1                  ; the T2 says that the format of [sndfdv] change
 alignb 8
 sndfdv: resq 1                  ; the device whose format was read last, for use now
 sndio: resq 1                   ; the number of the device that runs, 0: none
+sndhtm: resq 1                  ; that message: when it came, and its frame
+sndhfr: resq 1
 sndt0: resq 1                   ; when START_IO was sent
 sndthn: resq 1                  ; the clock: at this time (ns)
 sndthf: resq 1                  ; the device was at this frame
@@ -133,10 +145,20 @@ sndmxn: resd 1
 snddv: resb 20*SD_SIZE
 alignb 8
 t2newe: resb 0
+alignb 16
+stmfx:  resb 512                ; sound for programs (stream.inc): the program's xmm registers meanwhile
+stmrd:  resq 1                  ; frames taken out of [stmbuf] and put in, since it began
+stmwr:  resq 1
+stmend: resq 1                  ; behind the last frame of the program's in the ring
+sndoff: resq 1                  ; when the last STOP_IO was answered
+stmgap: resd 1                  ; how often there was no turn in time
+sndstm: resb 1                  ; 1 a program's stream runs, 2 it has to end
+stmno:  resb 1                  ; this program gets none
 %endif
 alignb 8
 snd_vend:
 %ifndef ARM
+stmbuf: resb 32768*4            ; STM_N frames
 %ifndef T2SIM                   ; the machine itself
 t2pio: resq 3                   ; functions 0, 1, 3: PciIo, handle, and as t2_alloc got it
 t2hnd: resq 3

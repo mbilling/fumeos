@@ -78,7 +78,7 @@ class Shared(T.Sim):
     def write(s, place, a, v):
         if place in (BOX, DOOR, F1): s.bad(f'place {place:x}h, {a:x}h written: it is the firmware\'s'); return False
         if place in (SHARED, WORDS, F3): s.f3 += 1
-        if place == F3 and v & 4 and not s.cmdreg[3] & 4 and not s.sign: s.bad('function 3 becomes a bus master while the sign is off')
+        if place == F3 and v & 4 and not s.cmdreg[3] & 4 and not s.sign and not s.denied: s.bad('function 3 becomes a bus master while the sign is off')
         return super().write(place, a, v)
     def ranges(s, d):
         super().ranges(d)
@@ -198,7 +198,7 @@ class Shared(T.Sim):
     # ---- after a command of the test, and at the end
     def settle(s):
         if s.tpl != 4: s.bad('the level is still', s.tpl)
-        if s.gone: return
+        if s.gone or s.state == 2: return                # 2: a program's stream goes on
         if s.ring is not None and s.ring + s.ringsize <= len(s.bar0) and any(s.bar0[s.ring:s.ring + s.ringsize]) and s.touched(): s.bad('the ring of the speaker is not all zeros at the end')
         if s.io and not s.deafto and not s.mute and not s.forbid: s.bad('a device still runs')
         if s.state == 1:
@@ -209,7 +209,7 @@ class Shared(T.Sim):
         else: s.owed.clear()
         want = s.found[3] | (2 if s.state == 1 else 0)
         if s.state != 1 and s.fn3: want &= ~4
-        if s.cmdreg[3] != want: s.bad(f'command register of function 3 is {s.cmdreg[3]:x}h and not {want:x}h in state', s.state)
+        if s.cmdreg[3] != want and not (s.state == 1 and 'needsbm' in s.f and s.access == 2 and s.cmdreg[3] == want | 4): s.bad(f'command register of function 3 is {s.cmdreg[3]:x}h and not {want:x}h in state', s.state)
         if s.sessions:
             if s.state in (0, 4):
                 if s.mark & 7 != 2: s.bad(f'after a good end the mark is {s.mark:x}h')
