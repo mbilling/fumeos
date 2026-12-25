@@ -389,6 +389,10 @@ flow('rec: completion twice', 0, None, 10, complete=lambda q, k, x: [(0, x), (0,
 flow('rec: STOP_IO: no response', 0, None, 12, send=on(3, 0, lambda m: [])); flow('rec: no message 4', 0, None, 17, stamp=lambda *a: [], reckw=dict(state=1), more=lambda c: c.eq('access', c.sim.access, 2))
 def again(c): c.eq('access', c.sim.access, 2); c.play(data=music(3000))
 flow('rec: no memory', 0, None, 6, alloc=lambda k, f, b: b if f == 1 else None, reckw=dict(state=1), more=again); flow('rec: memory above 4 GiB', 0, None, 6, alloc=lambda k, f, b: b if f == 1 else b + (1 << 32), reckw=dict(state=1), more=again)
+keeps = on(19, 1, patch(17, pack('<I', 1)))              # what this Mac's T2 says when the address is taken back (24)
+flow('rec: message 18 at the end: status', 0, None, 0, send=keeps, more=lambda c: (c.rec(), c.play()))
+flow('access: status always, message 18 at the end: status', 0, 0, 0, playkw=soft, lies=on2, send=keeps, more=lambda c: (c.rec(), c.play(**soft)))
+flow('rec: message 18 at the end: no response', 0, None, 12, send=on(19, 1, lambda m: []))
 flow('rec: message 18: no response', 0, None, 12, send=on(19, 0, lambda m: [])); flow('rec: message 18: status', 0, None, 13, send=on(19, 0, patch(17, pack('<I', 5))), reckw=dict(state=1), more=again)
 flow('rec: table is full', 0, None, 14, reckw=dict(state=1), more=again, setup=lambda s: s.table.extend([b'Extra %d' % i, 8, 1, None, 1, 1] for i in range(17)))
 def dies(name, dev, err, asked, **kw):                  # the session ends while a device runs: it is stopped all the same, and nothing can be written afterwards
@@ -832,8 +836,8 @@ def typed():                                            # the commands, as someb
     for what, t in (('up before hello', up), ('the fifth', fifth)): c.eq(what + ': no times, no question', 'in ms' in t or 'Does it still' in t, False)
     c.eq('the fifth: refused', 'four times' in fifth, True); c.eq('levels', max(abs(v) for x in T.frames(c.sim.capture) for v in x) <= T.CAP, True); return c.end().done()
 beside('typed', typed, True)
-def typedrec(spill):                                    # /sound rec, typed, on a T2 that refuses access
-    c = Beside(mark=0, lies=on2, **(dict(spill=True) if spill else {})); s = []
+def typedrec(spill):                                    # /sound rec, typed, on a T2 that refuses access and does not forget
+    c = Beside(mark=0, lies=on2, send=keeps, **(dict(spill=True) if spill else {})); s = []
     for x, want in ((' hello', 'Does it still work'), (' up', 'refused access'), (' rec', '/sound test first'), (' test', '[played]'), (' rec', '[recorded ')):
         s.append(c.cmd(10, 0, ord('y'), x.encode()).text); c.eq(f'/sound{x}: says {want}', want in s[-1], True)
     c.eq('the risk is said', 'THIS T2 REFUSED ACCESS' in s[-1], True); c.eq('wiped', 'is wiped' in s[-1], True); c.eq('wrote behind the ring', 'WROTE BEHIND' in s[-1], spill)

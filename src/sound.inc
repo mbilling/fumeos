@@ -2845,8 +2845,15 @@ mic_off:                        ; take it back. If that does not work the sessio
   jc .no
   mfence
   mov byte [t2micw],0
-  call mic_18
+  mov rsi,[rbx+SD_ID]           ; as mic_18, but a refusal ends nothing: this Mac's T2 answers 1 to an entry without
+  mov ecx,18                    ; an address (24). The table no longer has it, function 3 is no bus master in a
+  call t2_new                   ; moment, and the ring is never freed
+  mov ecx,21
+  call t2_must
   jc .die
+  cmp dword [t2rst],0
+  je .on
+  print `  it does not want to forget where the microphone wrote. That memory stays set aside,\n  and the T2 loses its access to it now\n`
 .on:
   mov ecx,2
   call snd_acc

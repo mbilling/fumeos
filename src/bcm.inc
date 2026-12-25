@@ -923,7 +923,10 @@ bcm_again:                      ; stop the chip, start it and join afresh. CF if
   mov eax,[btxdone]
   call putdec
   print `]`
+  call bcm_trail
   call flush
+  call nq_drop
+  mov byte [muted],1
   mov byte [muted],0
   print `\n[Wi-Fi: starting our own driver again: `
   call flush
@@ -2467,6 +2470,25 @@ bcm_poll:                       ; whatever the firmware has put on the control r
   je .none
   push rbx
   push r12
+  push rcx
+  push rdx
+  rdtsc                         ; how long nobody looked, for the log of a lost network
+  shl rdx,32
+  or rax,rdx
+  mov rcx,rax
+  xchg rcx,[bpolt]
+  sub rax,rcx
+  call bcm_ms
+  pop rdx
+  pop rcx
+  mov [bpolgap],eax
+  cmp eax,[nqgap]
+  jbe .gk
+  mov [nqgap],eax
+.gk:
+  cmp eax,[bgapmx]
+  jbe .l
+  mov [bgapmx],eax
 .l:
   mov rax,[bdma]
   add rax,[bid2hw]
@@ -2601,6 +2623,10 @@ bcm_rxitem:                     ; r12 = a frame the chip has put in one of our b
   cmp edx,[bmac]
   jne .na
   mov byte [barpr],1
+  mov edx,[rax+22]              ; where it lives, for netq.inc
+  mov [nqrmac],edx
+  mov dx,[rax+26]
+  mov [nqrmac+4],dx
 .na:
   cmp word [rax+12],0x0608      ; the router asking who has an address: which
   jne .nq
@@ -2799,6 +2825,146 @@ bcm_item:                       ; r12 = one message from the firmware
   mov r8d,0xD
   jmp bcm_bufpost
 
+BTR_N equ 24
+bcm_ms:                         ; rax = ticks -> eax = ms, at most 4000000000. Clobbers rcx, rdx
+  xor edx,edx
+  mov rcx,[tschz]
+  test rcx,rcx
+  jz .no
+  push rbx
+  mov rbx,rcx
+  mov ecx,1000
+  mul rcx
+  cmp rdx,rbx
+  jae .big
+  div rbx
+  pop rbx
+  mov ecx,4000000000
+  cmp rax,rcx
+  cmova rax,rcx
+  ret
+.big:
+  pop rbx
+.no:
+  xor eax,eax
+  ret
+
+bcm_note:                       ; ebx, r12d, r13d, eax = event, status, reason, flags: the last ones are kept for the log
+  push rax                      ; Preserves all but rcx, rdx, rdi
+  mov ecx,eax
+  cmp ebx,124                   ; there are many of these while it looks for networks
+  je .r
+  cmp ebx,69
+  je .r
+  mov eax,[btrn]
+  inc dword [btrn]
+  xor edx,edx
+  push rcx
+  mov ecx,BTR_N
+  div ecx
+  pop rcx
+  shl edx,4
+  lea rdi,[btr]
+  add rdi,rdx
+  mov [rdi+8],bx
+  mov [rdi+10],r12w
+  mov [rdi+12],r13w
+  mov [rdi+14],cx
+  rdtsc
+  mov [rdi],eax
+  mov [rdi+4],edx
+.r:
+  pop rax
+  ret
+
+bcm_trail:                      ; those, the oldest first
+  push rbx
+  push r12
+  print `\n  nobody had looked at the chip for `
+  mov eax,[blostgap]
+  call putdec
+  print ` ms then, `
+  mov eax,[bgapmx]
+  call putdec
+  print ` ms at most. Its last events (ms ago: event status reason flags):\n `
+  mov ebx,[btrn]
+  sub ebx,BTR_N
+  jns .l
+  xor ebx,ebx
+.l:
+  cmp ebx,[btrn]
+  jae .r
+  mov eax,ebx
+  inc ebx
+  xor edx,edx
+  mov ecx,BTR_N
+  div ecx
+  shl edx,4
+  lea r12,[btr]
+  add r12,rdx
+  print ` `
+  rdtsc
+  shl rdx,32
+  or rax,rdx
+  sub rax,[r12]
+  call bcm_ms
+  call putdec
+  print `: `
+  movzx eax,word [r12+8]
+  call putdec
+  print ` `
+  movzx eax,word [r12+10]
+  call putdec
+  print ` `
+  movzx eax,word [r12+12]
+  call putdec
+  print ` `
+  movzx eax,word [r12+14]
+  call putdec
+  print `;`
+  jmp .l
+.r:
+  print `\n`
+  pop r12
+  pop rbx
+  ret
+
+bcm_air:                        ; how well it hears the access point, and what makes it give up. Only asks
+  xor eax,eax                   ; the question is as long as its answer: a number and an address
+  mov [bans],rax
+  mov [bans+8],eax
+  mov ecx,127
+  lea rsi,[bans]
+  mov edx,12
+  call bcm_iocset
+  jc .r
+  test eax,eax
+  jnz .r
+  print `  signal -`
+  mov eax,[bans]
+  neg eax
+  call putdec
+  print ` dBm`
+  lea rsi,[s_bcnt]
+  call .var
+  lea rsi,[s_roam]
+  call .var
+  print `\n`
+.r: ret
+.var:
+  push rsi
+  print `, `
+  mov rsi,[rsp]
+  call puts
+  print ` `
+  pop rsi
+  mov ecx,262
+  call bcm_ioctl
+  jc .vr
+  mov eax,[bans]
+  call putdec
+.vr: ret
+
 bcm_event:                      ; rsi = an event from the firmware: shown, and noted
   push rbx
   push r12
@@ -2814,6 +2980,9 @@ bcm_event:                      ; rsi = an event from the firmware: shown, and n
   mov r13d,eax                  ; why
   movzx eax,word [rsi+26]
   xchg al,ah
+  call bcm_note
+  cmp ebx,69                    ; what a scan found
+  je .scan
   test ebx,ebx                  ; the answer to our join
   jnz .lk
   mov byte [bjdone],1
@@ -2838,6 +3007,8 @@ bcm_event:                      ; rsi = an event from the firmware: shown, and n
   mov byte [blost],1
   mov [blostev],ebx             ; for the log: what it was, and why
   mov [blostwy],r13d
+  mov ecx,[bpolgap]
+  mov [blostgap],ecx
 .k:
   cmp ebx,16                    ; the link
   jne .p
@@ -2893,6 +3064,9 @@ bcm_event:                      ; rsi = an event from the firmware: shown, and n
   mov eax,r13d
   call putdec
   print `\n`
+  jmp .q
+.scan:
+  call nq_scanev
 .q:
   pop r13
   pop r12
@@ -3517,6 +3691,8 @@ bcm_data:                       ; joined: rings for sending, then our TCP/IP ove
   mov ecx,86                    ; no power saving: it hears every frame, not only at beacons
   xor eax,eax
   call bcm_cmd
+  call bcm_air
+  mov dword [bgapmx],0
   mov rax,[nquiet]              ; no keyboard while Apple's driver is paused
   push rax
   mov byte [nquiet],1
@@ -3700,8 +3876,21 @@ bcm_dhshow:                     ; rax = an Ethernet frame, dl = its way: if DHCP
   pop rbx
 .r: ret
 
-bcm_arpt:                       ; rsi = where to: an ARP request for [bgw] from [bsta]. eax = 1 if
-  push rbx                      ; answered within 1 s, else 0; said
+bcm_arpt:                       ; as bcm_arpq, for a second, and says so
+  mov dword [barpw],1000
+  call bcm_arpq
+  test eax,eax
+  jz .no
+  print `answered`
+  mov eax,1
+  ret
+.no:
+  print `no`
+  xor eax,eax
+  ret
+
+bcm_arpq:                       ; rsi = where to: an ARP request for [bgw] from [bsta]. eax = 1 if
+  push rbx                      ; answered within [barpw] ms, else 0
   push rsi
   mov byte [barpr],0
   call tx_get
@@ -3733,7 +3922,8 @@ bcm_arpt:                       ; rsi = where to: an ARP request for [bgw] from 
   pop rcx
   call tx_send
   call own_ms
-  lea rbx,[rax+1000]
+  mov ebx,[barpw]
+  add rbx,rax
 .w:
   cmp byte [barpr],0
   jne .yes
@@ -3741,11 +3931,9 @@ bcm_arpt:                       ; rsi = where to: an ARP request for [bgw] from 
   call own_ms
   cmp rax,rbx
   jb .w
-  print `no`
   xor eax,eax
   jmp .r
 .yes:
-  print `answered`
   mov eax,1
 .r:
   pop rbx
@@ -3765,6 +3953,8 @@ p_bclm: db '\drivers\broadcom\C-4364__s-B3\bali.clmb',0
 p_btxc: db '\drivers\broadcom\C-4364__s-B3\bali.txcb',0
 s_ver: db 'ver',0
 s_mac: db 'cur_etheraddr',0
+s_bcnt: db 'bcn_timeout',0
+s_roam: db 'roam_off',0
 
 p_bfw: db '\drivers\broadcom\C-4364__s-B3\borneo.trx',0
 p_bnv: db '\drivers\broadcom\C-4364__s-B3\P-bali_M-HRPN_V-m__m-7.9.txt',0

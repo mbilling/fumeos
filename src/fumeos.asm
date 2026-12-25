@@ -366,6 +366,10 @@ start:
   je .reboot
   cmp eax,'net'
   je .net
+%ifndef ARM
+  cmp eax,'netq'
+  je .netq
+%endif
   cmp eax,'net '
   je .netset
   cmp eax,'dev'
@@ -517,6 +521,9 @@ start:
   call cmd_curl
   jmp .prompt
 %ifndef ARM
+.netq:                          ; how good the Wi-Fi has been
+  call cmd_netq
+  jmp .prompt
 .allowed:
   call cmd_allowed
   jmp .prompt
@@ -639,6 +646,7 @@ fatal:
 %endif
 %include "sound.inc"
 %include "stream.inc"            ; sound for programs
+%include "netq.inc"              ; how good the Wi-Fi is, over time
 
 ; ---- data ----
 %ifndef ARM
@@ -686,7 +694,7 @@ g_conctl: guid 0xF42F7782,0x012E,0x4C12,0x995649F94304F721  ; Apple console cont
 g_inex:   guid 0xDD9E7534,0x7762,0x4698,0x8C14F58517A625AA
 cmdlist: db 'help',0,'model',0,'new',0,'off',0,'reboot',0,'net',0,'dev',0,'wifi',0,'ipconfig',0,'ping',0,'disk',0,'fumefs',0
 %ifndef ARM
-  db 'allowed',0,'sound',0
+  db 'allowed',0,'sound',0,'netq',0
 %endif
   db 'curl',0,'dump',0,'join',0,'scan',0,'test',0,'bcm',0,'prot',0,'run',0,'drop',0,'keep',0,'revert',0
   db 'apps',0,'key',0,0
@@ -702,6 +710,9 @@ helptext:                       ; every command of cmdlist but /prot: test/run.p
   db ' Network  /ipconfig shows the address   /ping HOST   /curl URL [NAME to save]',10
   db '          /join chooses the Wi-Fi network   /scan   /net sets it up again',10
   db '          /net own, /net firmware: whose TCP/IP',10
+%ifndef ARM
+  db '          /netq: how good the Wi-Fi has been',10
+%endif
   db ' Stick    /disk: how fast   /disk cut: is all saved when it is pulled out',10
   db '          /fumefs opens the encrypted area, then /fumefs ls, cat, check, close',10
 %ifndef ARM
@@ -1200,6 +1211,49 @@ gnew: resq 2
 gdead: resq 1
 gsize: resd 1
 blostev: resd 1
+blostgap: resd 1                ; ms nobody had looked at the chip when we heard of it
+bgapmx: resd 1                  ; and the longest time since we joined
+bpolgap: resd 1
+btrn: resd 1                    ; the chip's last events: how many, and BTR_N of them: time, event, status, reason, flags
+alignb 8
+bpolt: resq 1
+btr: resb 24*16
+nqbeg: resq 1                   ; netq.inc: when these ten minutes began, the last sample, the last scan
+nqlast: resq 1
+nqscat: resq 1
+nqpos: resq 1
+nqbuf: resq 1
+nqwin:                          ; what a new ten minutes empties: each a count and its samples
+nqnoise: resd 65
+nqrtt: resd 65
+nqgaps: resd 65
+nqscms: resd 65
+nqcost: resd 65
+nqsent: resd 1
+nqlost: resd 1
+nqdrops: resd 1
+nqmoves: resd 1
+nqwinend:
+nqaps: resb 272*16
+nqsort: resd 64
+nqtk: resd 1
+nqscn: resd 1
+nqfake: resd 1
+nqgap: resd 1
+nqpn: resd 1
+nqap: resd 2
+nqrmac: resd 2
+barpw: resd 1
+nqapch: resw 1
+nqmut: resb 1
+nqtap: resb 1
+nqnono: resb 1
+nqnoscan: resb 1
+nqscing: resb 1
+alignb 8
+NQSC_SZ equ 72+16*2
+nqscb: resb NQSC_SZ
+nqpend: resb 8192
 blostwy: resd 1
 gon: resb 1
 alignb 8
@@ -1455,6 +1509,8 @@ nqwait: resq 1
 lpre: resq 1
 devloud: resq 1
 rlpoll: resq 1
+devtk: resd 1
+alignb 8
 lpos: resq 1
 lsent: resq 1
 devkey: resb 32

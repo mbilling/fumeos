@@ -165,6 +165,8 @@ readline:
 .waited:
   cmp qword [evidx],1
   jne .more
+  call dev_due
+  jc .wait
   cmp r12,rbx                   ; not while a line is being typed
   jne .wait
   call dev_poll

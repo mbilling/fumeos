@@ -956,4 +956,25 @@ if part('net'):
         used(H + ' -DOWNNET'); pc = PC(img); pc.model('1', 180); pc.expect('\n> ', 60)
         pc.send('net'); pc.expect('n: no  ', 90); time.sleep(1); raw('y'); pc.expect('Goal done.', 120); pc.expect('\n> '); need('rax=0x5' in results()[-1]['content'], results()[-1]); pc.off(); print('ok   control: without that turn nothing has come')
 
+if part('netq') and not ARM:                         # the Wi-Fi's quality over time, with made-up measurements
+    import statistics
+    used(H + ' -DDEVPOLL=1 -DNQTEST -DNQWIN=6000 -DNQFULL=6000'); put('/fumeos/dev', open(dl.CONF, 'rb').read()); serve_dev()
+    pc = PC(img); pc.model(None, 180); pc.expect('\n> ', 60); time.sleep(12)
+    pc.send('/netq'); out = pc.expect('\n> '); need('signal, joined;' in out and 'netq.csv' in out, out); time.sleep(75)
+    pc.ask('still here', 'echo: still here'); pc.off()
+    new, old = get('/fumeos/netq.csv').decode().splitlines(), (get('/fumeos/netq-old.csv') or b'').decode().splitlines()
+    HEAD = 'time;seconds;what;access point;channel;n;min;max;mean;median;sd'
+    need(new[0] == HEAD and old and old[0] == HEAD and len('\n'.join(old)) < 9000, (new[:2], old[:2])); rows = [l.split(';') for l in old[1:] + new[1:]]
+    need(all(len(r) == 11 for r in rows), [r for r in rows if len(r) != 11]); need(all(re.fullmatch(r'\d{4}(-\d\d){2} \d\d(:\d\d){2}', r[0]) for r in rows), rows)
+    first = [r for r in rows if r[0] == rows[1][0]]
+    j = [r for r in rows if r[2] == 'signal, joined'][:2]
+    need([r[3] for r in j] == ['00:11:22:33:44:55', '00:11:22:33:44:66'] and [r[4] for r in j] == ['36', '11'], j)
+    need(any(r[2] == 'moved to' and r[3] == '00:11:22:33:44:66' for r in rows), rows[:12])
+    def figures(r, v): return r[5:] == [str(len(v)), str(min(v)), str(max(v))] + [f'{x:.1f}' for x in (statistics.mean(v), statistics.median(v), statistics.pstdev(v))]
+    need(figures(j[0], [-51, -52, -53]), j[0]); n = int(j[1][5]); need(figures(j[1], [-54 - k for k in range(n)]), j[1])
+    rt = [r for r in rows if r[2] == 'router us'][0]; n = int(rt[5]); need(figures(rt, [1000 * (k + 1) for k in range(n)]), rt)
+    h = {(r[3], r[4], r[6]) for r in rows if r[2] == 'signal, heard'}; need(h == {('00:A0:B0:C0:D0:E0', '36', '-60'), ('00:A0:B0:C0:D0:EF', '11', '-70')}, h)
+    log = open(logf, errors='replace').read(); need(old[1] in log, 'not in the log sent'); need('signal, joined' not in pc.buf.split('/netq')[0], 'on the screen')
+    print(f'ok   /netq: {len(rows)} rows on the stick and over the dev link, figures as Python has them; the full file moves aside')
+
 need(not mock.errors, mock.errors); print('all passed')

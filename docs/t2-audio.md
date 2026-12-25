@@ -1427,3 +1427,27 @@ This Mac's T2 answers SET_REMOTE_ACCESS 2 with status 6 every time, and plays al
 - `/sound rec` says that this T2 refused access and asks before it starts.
 
 U: whether the T2 writes at all without access. Silence (peak -inf or nearly) or no message 4 would be the harmless ways to fail. The simulator cannot answer this.
+
+## 23. Run from the other computer, 23 December 2026, 14:11 to 14:15 (build 871dc7b5044f, made once with `-DFARTEST`)
+
+- M: `/sound hello`, `up`, `test`, `off` over the dev link, nobody at the Mac: no error, nothing misunderstood. Messages 4 at 37, 371 and 718 ms for frames 16640, 33280, 49920. Queues closed in 2 ms.
+- M: SET_REMOTE_ACCESS 2 was answered with status 6 three times again, function 3 as bus master or not.
+- M: with the session up the longest time between two looks was 284 ms, at the prompt, where the dev link is asked.
+- `/sound rec` was not run: the stick had not been copied.
+
+## 24. The first recording on the Mac, 23 December 2026, 16:19 (build 81aec8adc808)
+
+- M: `/sound rec` after `/sound test`. SET_REMOTE_ACCESS 2 was answered with 6 as always. Then only one more status: 1, to message 18. fumeos ended the session with SE_STATUS, wiped the recording and showed no loudness. The Mac and its keyboard went on.
+- By reading the code: `mic_on` sends message 18 before access 2, `mic_off` after it. So the refused message 18 was the second one, for the entry emptied by 7.4, and it was the first error of all. The first message 18, START_IO of the microphone, its clock and STOP_IO had therefore been accepted. M: the user saw the red sign.
+- U: whether samples arrived, and how loud they were.
+- S (Linux): no driver takes an input stream back that way, so nobody had seen this answer.
+
+**So now (D)**, in `mic_off`: a status in the answer to that second message 18 is said and does not end the session. The entry is empty, function 3 stops being a bus master right after, the ring is never freed. A missing answer still ends the session.
+
+## 25. The first complete recording on the Mac, 25 December 2026, 17:46 (build dabaeed2047d)
+
+- M: `/sound hello`, `up`, `test`, `rec`, all by the user at the Mac. 3000 ms recorded, peak -28.1 dBFS, mean -67.0 dBFS, after the high-pass and before amplification. So the T2 writes samples although it refuses access: that U of section 22 is settled.
+- M: messages 4 at 66, 414, 760 and 1107 ms for frames 16640, 33280, 49920, 66560.
+- M: the second message 18 was answered with status 1 again and, as intended (24), did not end the session. Nothing was written behind the ring's last page as far as is looked at.
+- M: the user chose to play it back; `snd_play` reported no error.
+- M: the user, asked whether the voice was heard in the playback, said "rec worked". The low mean beside the peak (39 dB apart) was not looked into.

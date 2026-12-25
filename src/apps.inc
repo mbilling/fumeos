@@ -528,6 +528,7 @@ service sv_key                  ; rcx = milliseconds to wait, -1 forever -> eax 
   cmp byte [ownbcm],0           ; our own Wi-Fi driver has nobody else to run it meanwhile
   je .nonet
   call bcm_idle
+  call nq_app
 .nonet:
   call snd_poll                 ; also without our own Wi-Fi driver
 %endif

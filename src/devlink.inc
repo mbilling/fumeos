@@ -13,6 +13,12 @@ PEND_MAX equ 0x80000
 log_c:                          ; eax = UTF-16 unit -> UTF-8 in the log. Preserves all
   cmp eax,13
   je .r
+%ifndef ARM
+  cmp byte [nqtap],0
+  je .nq
+  call nq_put
+.nq:
+%endif
   push rax
   cmp eax,0x80
   jb .one
@@ -208,14 +214,19 @@ log_sync:                       ; the log so far onto the stick, in case what co
 .r: ret
 
 dev_timer:                      ; ask again now and then while the prompt waits
+%ifndef ARM
+  cmp byte [bcmon],0            ; our own Wi-Fi driver wants it too
+  jne .want
+%endif
   cmp byte [devon],0
   je .r
+.want:
   cmp qword [devev],0
   jne .r
   bs CreateEvent,0x80000000,0,0,0,@devev
   test rax,rax
   jnz .no
-  bs SetTimer,[devev],1,DEVPOLL*10000000
+  bs SetTimer,[devev],1,2500000 ; four times a second, to serve the Wi-Fi chip; dev_due counts
   ret
 .no:
   mov qword [devev],0
@@ -474,7 +485,22 @@ dev_save:                       ; \fumeos\dev again, with this address and port
   pop rcx
   ret
 
-dev_poll:                       ; the timer went off at an idle prompt
+dev_due:                        ; a quarter of a second at the prompt. CF if DEVPOLL seconds are not over yet
+%ifndef ARM
+  cmp byte [bcmon],0
+  je .c
+  call bcm_turn                 ; what the network sent does not wait in the chip
+.c:
+%endif
+  inc dword [devtk]
+  cmp dword [devtk],DEVPOLL*4
+  ret
+
+dev_poll:                       ; DEVPOLL seconds at an idle prompt
+  mov dword [devtk],0
+%ifndef ARM
+  call nq_tick
+%endif
   cmp qword [devwait],0
   je .go
   dec qword [devwait]
